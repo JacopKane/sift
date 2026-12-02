@@ -12,6 +12,20 @@ Feature: The page in the browser
     Then the row "node_modules" says "rebuilds itself", its size, its age and "npm install"
     And the page says how many folders went unjudged, and why
 
+  @browser
+  Scenario Outline: The recorder stops before the first click when something is not pretend
+    Given a recording on the demo machine, but <what is wrong>
+    When I start the recorder
+    Then it stops before the first click, and says <what I read>
+    And nothing moved and no picture was saved
+
+    Examples:
+      | what is wrong                       | what I read                      |
+      | the Trash is outside the demo home  | where the Trash is               |
+      | the record is outside the demo home | where the record is              |
+      | the page shows the real user's name | which words on the page it found |
+      | the home is not a demo home         | which folder it refused          |
+
   Scenario: The page sift serves is built from the page source in this repo
     Given the page source and the built page in this repo
     Then the built page carries the fingerprint of that source
