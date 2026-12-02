@@ -12,6 +12,7 @@ import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from pytest_bdd import given, parsers, then, when
 
+from sift.basket import Basket, item_for
 from sift.classify import classify
 from sift.config import settings
 from sift.models import Classification, ScanNode, Verdict
@@ -126,12 +127,39 @@ def held(machine: Machine) -> Quarantine:
     # in a later survey of the same tree — but named after this machine, because
     # tmp_path.parent is shared across the whole run and a plain "quarantine"
     # there accumulates every scenario's moves.
-    return Quarantine(machine.root.parent / f"quarantine-{machine.root.name}")
+    beside = machine.root.parent / f"quarantine-{machine.root.name}"
+    trash = machine.path(".Trash")
+    if trash.exists():
+        # A scenario that gave this machine a Trash means that one. The record
+        # stays outside it, as it does on a real Mac, and in the machine's own
+        # .sift folder when the scenario made one.
+        ours = machine.path(".sift")
+        return Quarantine(trash, record=(ours if ours.exists() else beside) / "manifest.json")
+    return Quarantine(beside)
 
 
 @pytest.fixture
-def sizes_before(machine: Machine) -> dict[str, int]:
-    return {str(path): path.stat().st_size for path in machine.root.rglob("*") if path.is_file()}
+def contents_before(machine: Machine) -> dict[Path, bytes]:
+    """Every file as it was when a step first asked, so ask before anything moves.
+
+    Links are left out rather than followed: one that points somewhere unreadable
+    would fail here, in the measuring, instead of in the code under test.
+    """
+    return {
+        path: path.read_bytes()
+        for path in machine.root.rglob("*")
+        if not path.is_symlink() and path.is_file()
+    }
+
+
+@pytest.fixture
+def sizes_before(contents_before: dict[Path, bytes]) -> dict[str, int]:
+    return {str(path): len(contents) for path, contents in contents_before.items()}
+
+
+@pytest.fixture
+def basket() -> Basket:
+    return Basket()
 
 
 # ------------------------------------------- reclaiming and the basket ----
@@ -166,6 +194,18 @@ def i_reclaim_excluding(
     return held.reclaim(machine.path(relpath), excluding=[machine.path(kept)])
 
 
+@when(parsers.parse('I put "{relpath}" in the basket'))
+def i_put_in_the_basket(basket: Basket, machine: Machine, surveyed: ScanNode, relpath: str) -> None:
+    basket.add(item_for(surveyed, machine.path(relpath)))
+
+
+@when("I empty the basket", target_fixture="receipt")
+def i_empty_the_basket(basket: Basket, held: Quarantine, sizes_before: dict[str, int]) -> Receipt:
+    # sizes_before is asked for here so that it is measured now. Left to the step
+    # that checks it, it was first measured after undo and agreed with anything.
+    return basket.empty_into(held)
+
+
 @when("I undo", target_fixture="undone")
 def i_undo(held: Quarantine) -> Receipt:
     return held.undo()
@@ -197,12 +237,6 @@ def sitting_in_quarantine(held: Quarantine, receipt: Receipt) -> None:
     assert receipt.moved
     for entry in receipt.moved:
         assert entry.held_at.exists()
-
-
-@then(parsers.parse('"{relpath}" is not in quarantine'))
-def not_in_quarantine(held: Quarantine, machine: Machine, relpath: str) -> None:
-    name = machine.path(relpath).name
-    assert not any(slot.name.endswith(name) for slot in held.root.iterdir())
 
 
 @then("nothing was deleted")

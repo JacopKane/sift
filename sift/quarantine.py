@@ -13,7 +13,9 @@ can be taken back.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import platform
 import shutil
 from datetime import UTC, datetime
@@ -99,43 +101,62 @@ class Quarantine:
         verdict: Verdict | None = None,
         excluding: list[Path] | None = None,
     ) -> Receipt:
-        """Move *path* aside, leaving anything in *excluding* where it is.
+        """Move *path* aside whole, or leave it whole and say why.
 
-        Nothing is refused. The verdict travels with the move and onto the
+        No verdict refuses anything. It travels with the move and onto the
         manifest so the receipt can say what each thing was, but it is not a gate:
         a tool that says no is a tool people route around, usually with rm, which
         has no undo. The judgement is there to inform the choice, not to make it.
+
+        What can refuse is the disk. A rename either happens or does not. The
+        usual fallback, copying and then deleting the original, can stop halfway
+        with the files gone and nothing written down.
         """
         if not path.exists():
             return Receipt(refused=[f"{path} is not there"])
+        if excluding:
+            return Receipt(
+                refused=[f"{path} stayed whole, because sift cannot take a part of a folder yet."]
+            )
 
-        keep = set(excluding or [])
-        held_at = self._free_slot(path)
+        try:
+            # Read before anything moves. Read afterwards, a record inside the
+            # folder that just moved looks empty, and the next thing to be written
+            # down would erase every older line.
+            already_written = self._cached()
+        except Exception:
+            # Broken JSON is not an OSError, and leaves undo just as blind.
+            return Receipt(
+                refused=[
+                    f"{path} stayed where it is, because sift's record at "
+                    f"{self.manifest_path} could not be read."
+                ]
+            )
 
-        if keep:
-            # Move the directory, then put back what the proposal did not cover.
-            # Copying instead would double the disk use of the very operation
-            # meant to reduce it.
-            shutil.move(str(path), str(held_at))
-            path.mkdir(parents=True, exist_ok=True)
-            for kept in keep:
-                stowed = held_at / kept.relative_to(path)
-                if stowed.exists():
-                    shutil.move(str(stowed), str(kept))
-        else:
-            shutil.move(str(path), str(held_at))
+        try:
+            # Measured first, because a folder that cannot be measured must not
+            # have moved by the time we find out.
+            size_bytes = _size_of(path)
+            held_at = self._free_slot(path)
+            os.rename(path, held_at)
+        except OSError as failure:
+            return Receipt(refused=[_why_it_stayed(path, failure)])
 
         entry = Reclaimed(
             original=path,
             held_at=held_at,
-            size_bytes=_size_of(held_at),
+            size_bytes=size_bytes,
             at=datetime.now(UTC).isoformat(),
             verdict=verdict,
         )
         # The slot is already claimed on disk by the move itself, so the manifest
         # is the only thing that needs appending. Re-reading it per item turned a
         # basket of sixty into sixty read-and-rewrite cycles of a growing file.
-        self._record([*self._cached(), entry])
+        try:
+            self._record([*already_written, entry])
+        except Exception:
+            # Any failure, not only the disk's: without its line undo cannot find it.
+            return Receipt(refused=[_put_back(entry)])
         return Receipt(moved=[entry], freed_bytes=entry.size_bytes)
 
     def _cached(self) -> list[Reclaimed]:
@@ -179,11 +200,62 @@ class Quarantine:
         raise RuntimeError("quarantine is full; empty it before reclaiming more")
 
     def _record(self, entries: list[Reclaimed]) -> None:
-        self._entries = list(entries)
         self.manifest_path.write_text(
             json.dumps([entry.model_dump(mode="json") for entry in entries], indent=2),
             encoding="utf-8",
         )
+        # Remembered only once written, or a line that failed would be written
+        # along with the next thing that moves.
+        self._entries = list(entries)
+
+
+def _put_back(entry: Reclaimed) -> str:
+    """Undo a move that could not be written down, and say what happened."""
+    try:
+        if _is_free(entry.original):
+            os.rename(entry.held_at, entry.original)
+            return (
+                f"{entry.original} could not be written down in sift's record, so it was put back."
+            )
+    except OSError:
+        pass  # Said below, the same as when something new is at the old place.
+    return (
+        f"{entry.original} could not be written down in sift's record, and could not "
+        f"be put back either. It is in the Trash at {entry.held_at}."
+    )
+
+
+def _is_free(place: Path) -> bool:
+    """Whether nothing at all is there, not even a broken link.
+
+    A rename replaces a file without asking, so a program that saved its file again
+    in the meantime would lose it. os.path.lexists would call a place it may not
+    look at free, so any other error is left to the caller.
+    """
+    try:
+        os.lstat(place)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _why_it_stayed(path: Path, failure: OSError) -> str:
+    """What the system refused, in words a person can act on."""
+    inside = Path(failure.filename) if failure.filename else path
+    if inside != path and os.path.islink(inside):
+        return f"{path} holds a link that sift cannot follow, so it stayed where it is: {inside}"
+    if failure.errno == errno.EXDEV:
+        return (
+            f"{path} is on another disk. sift only moves things within one disk, "
+            "so it stayed where it is."
+        )
+    if failure.errno == errno.EINVAL:
+        return f"{path} cannot be moved into itself, so it stayed where it is."
+    if failure.errno in (errno.EACCES, errno.EPERM):
+        if not os.access(path.parent, os.W_OK):
+            return f"{path} sits in a folder that cannot be changed, so it stayed where it is."
+        return f"{path} is protected by macOS or by its own permissions, so it stayed where it is."
+    return f"{path} could not be moved, so it stayed where it is: {failure.strerror}"
 
 
 def _size_of(path: Path) -> int:
