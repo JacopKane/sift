@@ -8,15 +8,18 @@ a filesystem library.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sift.ask import ask
 from sift.basket import Basket, item_for
@@ -45,6 +48,9 @@ MIN_SHARE = 0.004
 """Children smaller than this fraction of the whole are folded into their parent
 rather than drawn as slivers nobody can click."""
 
+THIS_COMPUTER = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(:\d+)?")
+"""The Host header of a request that was addressed to this computer by name."""
+
 
 class Question(BaseModel):
     root: str
@@ -72,8 +78,55 @@ class DroppedFile(BaseModel):
     size_bytes: int
 
 
+async def only_our_own_page(request: Request) -> None:
+    """Refuse an API request that another website made the browser send.
+
+    Listening on 127.0.0.1 keeps other computers out, but not the other tabs of
+    this one. Only the API is guarded, so a link to the page still opens it.
+    """
+    # Not request.url, which is built from the Host header we are about to check.
+    if not request.scope["path"].startswith("/api/"):
+        return
+
+    # A website can point its own name at 127.0.0.1, and then the browser calls it
+    # the same origin as us. The Host still carries that name.
+    host = request.headers.get("host", "")
+    if not THIS_COMPUTER.fullmatch(host):
+        raise HTTPException(400, "Sift only answers to this computer's own address.")
+
+    origin = request.headers.get("origin")
+    foreign_origin = origin is not None and origin.partition("://")[2] != host
+    # An image or a link sends no Origin, and a survey is a GET that can start a
+    # paid model call. Sec-Fetch-Site still says where that request came from.
+    foreign_site = request.headers.get("sec-fetch-site", "none") not in ("same-origin", "none")
+    if foreign_origin or foreign_site:
+        raise HTTPException(403, "Only Sift's own page can ask for this.")
+
+
+class NeverInAFrame:
+    """Tell the browser that no page may show sift in a frame.
+
+    A click in such a frame comes from our own page, so the guard above lets it
+    through. This wraps the whole app because FastAPI adds /docs and /redoc itself.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_header(message: Message) -> None:
+            # Only the start of an answer changes, so the survey still streams.
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+            await send(message)
+
+        await self.app(scope, receive, send_with_header)
+
+
 def create_app(home: Path | None = None, quarantine: Path | None = None) -> FastAPI:
-    app = FastAPI(title="Sift")
+    app = FastAPI(title="Sift", dependencies=[Depends(only_our_own_page)])
+    app.add_middleware(NeverInAFrame)
     held = Quarantine(quarantine) if quarantine else Quarantine.native()
 
     # The last survey per root, so a question can be answered without walking the
