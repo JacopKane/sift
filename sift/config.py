@@ -38,13 +38,23 @@ class Settings(BaseSettings):
         return self.sift_model
 
     @property
-    def api_key(self) -> str | None:
-        """The key for whichever provider is selected, or None if it isn't set."""
+    def keys_by_provider(self) -> dict[str, str | None]:
+        """The providers whose key Sift reads. Any other one may not need a key."""
         return {
             "google_genai": self.google_api_key,
             "anthropic": self.anthropic_api_key,
             "openai": self.openai_api_key,
-        }.get(self.sift_provider)
+        }
+
+    @property
+    def api_key(self) -> str | None:
+        """The key for whichever provider is selected, or None if it isn't set."""
+        return self.keys_by_provider.get(self.sift_provider)
+
+    @property
+    def key_is_missing(self) -> bool:
+        """Whether the selected provider wants a key that Sift reads, and has none."""
+        return self.sift_provider in self.keys_by_provider and not self.api_key
 
 
 @lru_cache(maxsize=1)

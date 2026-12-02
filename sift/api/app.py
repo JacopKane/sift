@@ -22,6 +22,7 @@ from sift.ask import ask
 from sift.basket import Basket, item_for
 from sift.catalog import load_catalog
 from sift.classify import classify
+from sift.config import settings
 from sift.duplicates import find_duplicates
 from sift.models import Classification, Plan, ScanNode, Verdict
 from sift.places import places
@@ -326,6 +327,11 @@ def _stream(
 
 
 def _short(failure: Exception) -> str:
+    # Asked only after the model has failed. A missing key is no proof beforehand
+    # that it will, because the model library can find one on its own. For the same
+    # reason this speaks of sift's key, and does not say there is none at all.
+    if settings().key_is_missing:
+        return f"sift has no key for {settings().provider}"
     detail = str(failure).strip().splitlines()
     return (detail[0] if detail else failure.__class__.__name__)[:120]
 
