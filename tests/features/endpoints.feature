@@ -31,6 +31,15 @@ Feature: What the browser can do
     When the browser empties the basket
     Then ".ssh" is gone from where it was
 
+  Scenario: A row that is out of date takes nothing
+    Given one survey of Downloads is open in two tabs
+    And I emptied the row "loose files in Downloads" in the first tab
+    When I press + on that same row in the second tab
+    Then sift answers that the row is out of date and to survey again
+    And the basket is still empty, and "old-site" and everything else in Downloads never moved
+    When I take the whole folder "old-site", as the button on an Ask answer does
+    Then the whole of "old-site" is in the basket
+
   Scenario: The browser can ask for duplicates
     Given a file "Downloads/report.pdf" holding "quarterly numbers"
     And a file "Archive/report-final.pdf" holding "quarterly numbers"

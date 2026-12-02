@@ -30,18 +30,37 @@ Feature: Reclaiming space, reversibly
     When I reclaim "Sites/client-app/node_modules"
     Then it reports freeing the size of "Sites/client-app/node_modules"
 
-  Scenario Outline: What a proposal excludes is left exactly where it is
-    Given a file "Sites/client-app/config/local/keep.txt" holding "my local settings"
-    When I reclaim "Sites/client-app" but not "<kept>"
-    Then every file that was in "Sites/client-app" is still there, with the same contents
-    And no copy of it is in the Trash
-    And the record has no line for it
-    And the receipt says in words that sift cannot take a part of a folder yet
+  Scenario: What a proposal excludes is left exactly where it is
+    Given a project "app" with a big "logs" folder and "config/local/keep.txt"
+    And in "app" a link to "keep.txt", and a link into a folder that nobody may read
+    And the row "the rest of app", which leaves "config/local/keep.txt" alone
+    And after that survey a folder "new-idea" appears in "app"
+    When I put that row in the basket and empty it
+    Then "keep.txt", the two folders above it and "new-idea" never moved
+    And both links are in the Trash as links
+    And everything else the survey saw is in the Trash, each thing with its own line in the record
+    When a link to nowhere appears where "logs" was, and I undo
+    Then that link is untouched, "logs" is still in the Trash with its line, and the answer says why
+    And everything else is back, and both links point where they did
 
-    Examples:
-      | kept                                   |
-      | Sites/client-app/src                   |
-      | Sites/client-app/config/local/keep.txt |
+  Scenario: A folder that became a link after the survey is not followed
+    Given a project "app" with a "config" folder, and the row "the rest of app"
+    And after that survey "config" is replaced by a link to a folder elsewhere
+    When I put that row in the basket and empty it
+    Then nothing behind that link moved
+
+  Scenario: Taking loose files takes only the files the survey saw
+    Given Downloads holds "dataset-export.zip", "invoice-2023.pdf" and a project "old-site" with its own "node_modules"
+    And I survey Downloads itself, and "loose files in Downloads" is judged to rebuild itself
+    And after that a link and a folder "new-idea" appear in Downloads
+    When I put the rows "loose files in Downloads" and "node_modules" in the basket
+    Then the basket shows the size of those files and of node_modules, not of all of Downloads
+    When I empty the basket
+    Then every loose file is in the Trash, and so is "node_modules", each with its own line in the record
+    And the rest of "old-site", the link and "new-idea" never moved
+    And both rows are gone, and the list, the map and the totals shrank by what moved
+    When I undo
+    Then everything is back where it was, with no new folder beside it
 
   Scenario: Something irreplaceable is moved aside like anything else, and recorded as what it is
     When I reclaim ".ssh"
@@ -89,6 +108,5 @@ Feature: Reclaiming space, reversibly
       | Sites/client-app/mockups      | nobody may change the folder Sites/client-app                | sits in a folder that cannot be changed |
       | USB stick/old photos          | the stick is another disk, and one photo on it is locked     | is on another disk                      |
       | .Trash                        | the Trash itself is in the survey                            | cannot be moved into itself             |
-      | Sites/client-app/node_modules | a link in it points into a folder that nobody may read       | holds a link that sift cannot follow    |
       | Library/Caches                | sift cannot write its record                                 | could not be written down               |
       | .sift                         | it holds sift's own record                                   | could not be written down               |

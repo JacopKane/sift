@@ -17,7 +17,7 @@
 	import Totals, { type Total } from '$lib/components/Totals.svelte';
 	import Scanning from '$lib/components/Scanning.svelte';
 	import { size, type Verdict } from '$lib/format';
-	import type { Plan, AskResult, BasketState, DuplicateReport } from '$lib/types';
+	import type { Plan, AskResult, BasketState, DuplicateReport, Taking } from '$lib/types';
 
 	const STEPS = ['Choose', 'Review', 'Reclaim'];
 
@@ -203,13 +203,25 @@
 	// Nothing is refused, so there is nothing to confirm here. The Trash panel is
 	// the confirmation: what you picked is listed, coloured by what it costs, and
 	// emptying is a separate press with a countdown you can cancel.
-	async function addToBasket(path: string): Promise<void> {
+	async function addToBasket(path: string, taking: Taking): Promise<void> {
+		// Sent along, so a row that this page shows as it used to be is not taken as
+		// what it has become since.
+		const row = [...(plan?.proposals ?? []), ...(plan?.irreplaceable ?? [])].find((item) =>
+			item.paths.includes(path)
+		);
 		const res = await fetch('/api/basket', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ root: surveyedRoot, path })
+			body: JSON.stringify({ root: surveyedRoot, path, taking, size_bytes: row?.size_bytes })
 		});
-		basket = await res.json();
+		const body = await res.json();
+		if (!res.ok) {
+			// Not a basket. Shown as one, it would empty the Trash panel and break it.
+			problem =
+				typeof body.detail === 'string' ? body.detail : 'That could not go in the Trash panel.';
+			return;
+		}
+		basket = body;
 		step = 2;
 	}
 
@@ -431,7 +443,7 @@
 								<span class="tabular" style="color: var(--muted)">{size(file.size_bytes)}</span>
 								<button
 									type="button"
-									onclick={() => addToBasket(file.path)}
+									onclick={() => addToBasket(file.path, 'folder')}
 									class="rounded p-1 transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]"
 									style="color: var(--muted)"
 									aria-label="Add {file.name} to the Trash"
@@ -443,7 +455,7 @@
 						{#if answer.selected.length}
 							<button
 								type="button"
-								onclick={() => answer?.selected.forEach((f) => addToBasket(f.path))}
+								onclick={() => answer?.selected.forEach((f) => addToBasket(f.path, 'folder'))}
 								class="mt-1.5 flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors hover:bg-[var(--hover)]"
 								style="border-color: var(--edge); color: var(--text)"
 							>
@@ -520,7 +532,7 @@
 				<BasketDock
 					items={basket.items}
 					total={basket.total_bytes}
-					onDrop={(path) => addToBasket(path)}
+					onDrop={(path) => addToBasket(path, 'row')}
 					onEmpty={emptyBasket}
 					onClear={clearBasket}
 					onUndo={undo}

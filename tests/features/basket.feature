@@ -57,3 +57,13 @@ Feature: Deciding for yourself what goes
     And I empty the basket
     Then quarantine holds 2 items
     And it reports freeing what the basket held
+
+  Scenario: One locked file stays, and the rest of its row moves
+    Given ten invoices in Downloads, with "invoice-2023.pdf" in the middle, locked in Finder
+    And I survey Downloads itself, and "loose files in Downloads" is judged to rebuild itself
+    When I put that row in the basket and empty it
+    Then every other loose file is in the Trash with its line
+    And "invoice-2023.pdf" is still in Downloads, still locked, and has no line
+    And the receipt says that it is locked, and the row stays with that one file
+    When I undo
+    Then every invoice is back in Downloads

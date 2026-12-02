@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import os
+import platform
+import stat
+import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from langchain_core.callbacks import BaseCallbackHandler
 from pytest_bdd import given, parsers, then, when
 
+from sift.api import create_app
 from sift.basket import Basket, item_for
 from sift.classify import classify
+from sift.classify.classifier import _Judgement, answers_from
 from sift.config import settings
 from sift.models import Classification, ScanNode, Verdict
 from sift.quarantine import Quarantine, Receipt
@@ -181,6 +187,178 @@ def basket() -> Basket:
     return Basket()
 
 
+# ----------------------------------------------------- the page in use ----
+
+
+@pytest.fixture
+def client(machine: Machine, beside: Path) -> Iterator[TestClient]:
+    # Entered as a context manager so every request in a scenario shares one
+    # event loop, exactly as they would in the running app. A TestClient used
+    # without this gives each request a loop of its own, which would hide the
+    # very thing the responsiveness scenario is looking for.
+    with TestClient(
+        create_app(
+            home=machine.root,
+            quarantine=beside,
+        ),
+        base_url="http://127.0.0.1",
+    ) as client:
+        yield client
+
+
+def layout(folder: Path) -> dict[str, tuple[int, int, bytes | str]]:
+    """What is in *folder*, down to which file it is and not only what it says.
+
+    The inode is what tells a thing that stayed, or moved and came back, from a
+    copy that was put in its place.
+    """
+    found: dict[str, tuple[int, int, bytes | str]] = {}
+    for path in [folder, *folder.rglob("*")]:
+        seen = path.lstat()
+        kind = stat.S_IFMT(seen.st_mode)
+        holds: bytes | str = ""
+        if stat.S_ISLNK(seen.st_mode):
+            holds = os.readlink(path)
+        elif stat.S_ISREG(seen.st_mode):
+            holds = path.read_bytes()
+        found[str(path.relative_to(folder))] = (kind, seen.st_ino, holds)
+    return found
+
+
+class OpenPage:
+    """The page with one survey on it, and the presses a person can make there."""
+
+    def __init__(self, client: TestClient, held: Quarantine, root: Path) -> None:
+        self.client, self.held, self.root = client, held, root
+        self.payload: dict[str, Any] = {}
+        self.before: dict[str, tuple[int, int, bytes | str]] = {}
+
+    def survey(self, judged: Sequence[str]) -> None:
+        """Survey for real, then judge the candidates with these labels by hand.
+
+        The verdicts are written by hand because no model is asked. They go through
+        the code that reads a real reply and the function that stores a real one.
+        """
+        response = self.client.get("/api/survey", params={"root": str(self.root)})
+        assert "event: done" in response.text, response.text
+        surveys = self.client.app.state.surveys  # type: ignore[attr-defined]
+        tree = surveys.trees[str(self.root)]
+        candidates = [c for c in candidates_for_model(tree) if c.label in judged]
+        assert sorted(c.label for c in candidates) == sorted(judged), (
+            f"the survey did not ask about exactly {judged}"
+        )
+        reply = [
+            _Judgement(
+                path=str(candidate.path),
+                verdict=Verdict.REGENERABLE,
+                reason="judged by hand",
+                restore="download it again",
+            )
+            for candidate in candidates
+        ]
+        plan = surveys.keep(str(self.root), tree, answers_from(reply, candidates))
+        self.show(plan.model_dump(mode="json"), {})
+        self.first_totals = {
+            "total": plan.surveyed_bytes,
+            "reclaimable": plan.reclaimable_bytes,
+            "map": tree.size_bytes,
+        }
+
+    def show(self, plan: dict[str, Any], chart: dict[str, Any]) -> None:
+        self.plan, self.chart = plan, chart
+
+    def rows(self) -> list[dict[str, Any]]:
+        return [*self.plan["proposals"], *self.plan["irreplaceable"]]
+
+    def row(self, label: str) -> dict[str, Any]:
+        found = [row for row in self.rows() if row["label"] == label]
+        assert len(found) == 1, f"{label} is in the list {len(found)} times"
+        return found[0]
+
+    def press_plus(self, row: dict[str, Any]) -> Any:
+        return self.take(row["paths"][0], taking="row", size_bytes=row["size_bytes"])
+
+    def take(self, path: str | Path, taking: str | None, size_bytes: int | None = None) -> Any:
+        self.before = self.before or layout(self.root)
+        says = {
+            "root": str(self.root),
+            "path": str(path),
+            "taking": taking,
+            "size_bytes": size_bytes,
+        }
+        return self.client.post(
+            "/api/basket", json={key: said for key, said in says.items() if said is not None}
+        )
+
+    def put_row_in_basket(self, label: str) -> dict[str, Any]:
+        response = self.press_plus(self.row(label))
+        assert response.status_code == 200, response.text
+        return dict(response.json())
+
+    def empty(self) -> Receipt:
+        response = self.client.post("/api/basket/empty", params={"root": str(self.root)})
+        assert response.status_code == 200, response.text
+        self.payload = response.json()
+        self.show(self.payload["plan"], self.payload["chart"])
+        return Receipt(
+            moved=[e for e in self.held.held() if str(e.original) in self.payload["moved"]],
+            freed_bytes=self.payload["freed_bytes"],
+            refused=self.payload["refused"],
+        )
+
+    def undo(self) -> Receipt:
+        response = self.client.post("/api/undo")
+        assert response.status_code == 200, response.text
+        return Receipt(refused=response.json().get("refused", []))
+
+
+@pytest.fixture
+def open_page() -> OpenPage | None:
+    """None until a step opens the page. Without one, the basket is used directly."""
+    return None
+
+
+def small_enough_to_be_loose(downloads: Path) -> None:
+    # The survey makes a row of its own for each big file, and these scenarios are
+    # about the row for what is left.
+    for name in ("screen-recording-2024-11-14.mp4", "dataset-export.zip"):
+        (downloads / name).write_bytes(name.encode() * 800)
+
+
+@given(
+    'I survey Downloads itself, and "loose files in Downloads" is judged to rebuild itself',
+    target_fixture="open_page",
+)
+def survey_downloads_itself(client: TestClient, held: Quarantine, machine: Machine) -> OpenPage:
+    page = OpenPage(client, held, machine.path("Downloads"))
+    # A real survey judges the loose files of a project in there too. Its folder is
+    # then also one that stays, and what else is in it must keep its own line.
+    projects = [folder.name for folder in page.root.iterdir() if folder.is_dir()]
+    page.survey(judged=[f"loose files in {name}" for name in ("Downloads", *projects)])
+    return page
+
+
+@pytest.fixture
+def row_to_take() -> str:
+    """The row a scenario means by "that row", unless one of its steps names another."""
+    return "loose files in Downloads"
+
+
+@when("I put that row in the basket and empty it", target_fixture="receipt")
+def put_that_row_in_and_empty(open_page: OpenPage, row_to_take: str) -> Receipt:
+    open_page.put_row_in_basket(row_to_take)
+    return open_page.empty()
+
+
+def run(*command: str | Path) -> None:
+    subprocess.run(command, check=True, capture_output=True)
+
+
+def only_on_a_mac(why: str) -> None:
+    if platform.system() != "Darwin":
+        pytest.skip(why)
+
+
 # ------------------------------------------- reclaiming and the basket ----
 
 
@@ -206,28 +384,28 @@ def i_reclaim(
     return held.reclaim(target, verdict=_verdict_for(surveyed, target))
 
 
-@when(parsers.parse('I reclaim "{relpath}" but not "{kept}"'), target_fixture="receipt")
-def i_reclaim_excluding(
-    held: Quarantine, machine: Machine, sizes_before: dict[str, int], relpath: str, kept: str
-) -> Receipt:
-    return held.reclaim(machine.path(relpath), excluding=[machine.path(kept)])
-
-
 @when(parsers.parse('I put "{relpath}" in the basket'))
 def i_put_in_the_basket(basket: Basket, machine: Machine, surveyed: ScanNode, relpath: str) -> None:
     basket.add(item_for(surveyed, machine.path(relpath)))
 
 
 @when("I empty the basket", target_fixture="receipt")
-def i_empty_the_basket(basket: Basket, held: Quarantine, sizes_before: dict[str, int]) -> Receipt:
+def i_empty_the_basket(
+    basket: Basket,
+    held: Quarantine,
+    sizes_before: dict[str, int],
+    open_page: OpenPage | None,
+) -> Receipt:
+    if open_page is not None:
+        return open_page.empty()
     # sizes_before is asked for here so that it is measured now. Left to the step
     # that checks it, it was first measured after undo and agreed with anything.
     return basket.empty_into(held)
 
 
 @when("I undo", target_fixture="undone")
-def i_undo(held: Quarantine) -> Receipt:
-    return held.undo()
+def i_undo(held: Quarantine, open_page: OpenPage | None) -> Receipt:
+    return open_page.undo() if open_page is not None else held.undo()
 
 
 @then(parsers.parse('the manifest records "{relpath}" as irreplaceable'))
