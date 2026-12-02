@@ -22,7 +22,7 @@ scenarios("places.feature")
 
 @pytest.fixture
 def client(machine: Machine) -> TestClient:
-    return TestClient(create_app(home=machine.root))
+    return TestClient(create_app(home=machine.root), base_url="http://127.0.0.1")
 
 
 @given(parsers.parse('"{relpath}" has been taken away'))

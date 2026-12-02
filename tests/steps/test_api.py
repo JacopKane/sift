@@ -39,7 +39,7 @@ def _events(raw: str) -> list[dict[str, Any]]:
 
 @when("the browser surveys the machine", target_fixture="events")
 def browser_surveys(machine: Machine) -> list[dict[str, Any]]:
-    client = TestClient(create_app(home=machine.root))
+    client = TestClient(create_app(home=machine.root), base_url="http://127.0.0.1")
     response = client.get("/api/survey", params={"root": str(machine.root)})
     assert response.status_code == 200
     return _events(response.text)
@@ -53,7 +53,7 @@ def browser_surveys_and_judges(
     # shares this step and has to run without one.
     if request.node.get_closest_marker("slow") and not config.settings().api_key:
         pytest.skip(f"no API key configured for provider {config.settings().provider}")
-    client = TestClient(create_app(home=machine.root))
+    client = TestClient(create_app(home=machine.root), base_url="http://127.0.0.1")
     response = client.get("/api/survey", params={"root": str(machine.root), "judge": True})
     assert response.status_code == 200
     return _events(response.text)
@@ -100,7 +100,7 @@ def served_plan_adds_up(events: list[dict[str, Any]]) -> None:
 
 @when("the browser opens the app", target_fixture="page")
 def browser_opens_app(machine: Machine) -> str:
-    client = TestClient(create_app(home=machine.root))
+    client = TestClient(create_app(home=machine.root), base_url="http://127.0.0.1")
     response = client.get("/")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
@@ -208,7 +208,7 @@ def page_names_product(page: str) -> None:
 
 @when("the survey is asked for a folder that is not there", target_fixture="events")
 def survey_a_missing_folder(machine: Machine) -> list[dict[str, Any]]:
-    client = TestClient(create_app(home=machine.root))
+    client = TestClient(create_app(home=machine.root), base_url="http://127.0.0.1")
     response = client.get("/api/survey", params={"root": str(machine.root / "no-such-folder")})
     assert response.status_code == 200
     return _events(response.text)

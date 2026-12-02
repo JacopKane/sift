@@ -50,3 +50,21 @@ Feature: What the browser can do
     And the browser starts looking for duplicates
     And the browser asks for the page while that is still running
     Then the page comes back before the duplicate scan does
+
+  Scenario Outline: Only sift's own page can make sift act
+    Given "node_modules" is in the basket, and an earlier emptying can be undone
+    When <who> asks sift to <do what>
+    Then sift answers <code>
+    And <what happened>
+
+    Examples:
+      | who                                               | do what                         | code | what happened                              |
+      | https://other.example                             | empty the basket                | 403  | nothing moved                              |
+      | https://other.example                             | undo                            | 403  | nothing came back                          |
+      | https://other.example                             | survey Downloads with the model | 403  | nothing was read and no model was asked    |
+      | an address that only pretends to be this computer | empty the basket                | 400  | nothing moved                              |
+      | sift's own page                                   | empty the basket                | 200  | node_modules is in the Trash with its line |
+
+  Scenario: No other website can show sift inside its own page
+    When a website asks for sift's page
+    Then sift tells the browser that no page may put it in a frame

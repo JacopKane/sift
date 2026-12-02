@@ -19,9 +19,15 @@ from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
 from sift.api import create_app
+from sift.quarantine import Quarantine
 from tests.machine import Machine
 
 scenarios("endpoints.feature")
+
+THIS_COMPUTER = "http://127.0.0.1"
+NODE_MODULES = "Sites/client-app/node_modules"
+EMPTIED_EARLIER = "Sites/old-project/target"
+SENT = ("Host", "Origin", "Sec-Fetch-Site")
 
 
 @pytest.fixture
@@ -34,7 +40,8 @@ def client(machine: Machine) -> Iterator[TestClient]:
         create_app(
             home=machine.root,
             quarantine=machine.root.parent / f"quarantine-{machine.root.name}",
-        )
+        ),
+        base_url=THIS_COMPUTER,
     ) as client:
         yield client
 
@@ -247,3 +254,138 @@ def nothing_counted_twice(emptied: dict[str, Any]) -> None:
     assert claimed <= plan["surveyed_bytes"], (
         f"the plan promises {claimed} bytes out of {plan['surveyed_bytes']} surveyed"
     )
+
+
+# ------------------------------------------- who is allowed to ask ----
+
+
+def _headers_from(who: str) -> list[dict[str, str]]:
+    """Every set of headers a browser could send for *who*.
+
+    A website reaches sift in more than one way and the headers differ, so one
+    refused request proves little. Each set has to get the same answer.
+    """
+    if who == "sift's own page":
+        # A person can open sift by any of these names, on any port.
+        addresses = [
+            f"{name}{port}"
+            for name in ("127.0.0.1", "localhost", "[::1]")
+            for port in ("", ":8765")
+        ]
+        return [
+            {"Host": address, "Origin": f"http://{address}", "Sec-Fetch-Site": "same-origin"}
+            for address in addresses
+        ]
+    if who == "an address that only pretends to be this computer":
+        # A website can point its own name at 127.0.0.1. The browser then sees one
+        # origin, so only the Host still names the website.
+        pretenders = ("other.example", "127.0.0.1.other.example", "localhost.other.example")
+        return [
+            {"Host": name, "Origin": f"http://{name}", "Sec-Fetch-Site": "same-origin"}
+            for name in pretenders
+        ]
+    return [
+        {"Origin": who, "Sec-Fetch-Site": "cross-site"},
+        {"Origin": who},  # a browser older than Sec-Fetch-Site
+        {"Origin": "null"},  # the same browser, from a sandboxed frame
+        {"Sec-Fetch-Site": "cross-site"},  # an image or a link, which sends no Origin
+    ]
+
+
+def _on_disk(*roots: Path) -> dict[Path, bytes]:
+    return {path: path.read_bytes() for root in roots for path in root.rglob("*") if path.is_file()}
+
+
+@given(
+    '"node_modules" is in the basket, and an earlier emptying can be undone',
+    target_fixture="disk_before",
+)
+def basket_and_earlier_emptying(
+    client: TestClient, machine: Machine, held: Quarantine
+) -> dict[Path, bytes]:
+    browser_surveys_for_endpoints(client, machine)
+    browser_baskets(client, machine, EMPTIED_EARLIER)
+    browser_empties(client, machine)
+    reply = browser_baskets(client, machine, NODE_MODULES)
+
+    assert [item["path"] for item in reply.json()["items"]] == [str(machine.path(NODE_MODULES))]
+    assert [entry.original for entry in held.held()] == [machine.path(EMPTIED_EARLIER)]
+    return _on_disk(machine.root, held.root)
+
+
+@when(parsers.parse("{who} asks sift to {action}"), target_fixture="answers")
+def asks_sift_to(client: TestClient, machine: Machine, who: str, action: str) -> list[Any]:
+    method, url, params = {
+        "empty the basket": ("POST", "/api/basket/empty", {"root": str(machine.root)}),
+        "undo": ("POST", "/api/undo", {}),
+        "survey Downloads with the model": (
+            "GET",
+            "/api/survey",
+            {"root": str(machine.path("Downloads")), "judge": "true"},
+        ),
+    }[action]
+    return [
+        client.request(method, url, params=params, headers=headers)
+        for headers in _headers_from(who)
+    ]
+
+
+@then(parsers.parse("sift answers {code:d}"))
+def sift_answers(answers: list[Any], code: int) -> None:
+    given = [
+        (answer.status_code, {name: answer.request.headers.get(name) for name in SENT})
+        for answer in answers
+    ]
+    assert all(status == code for status, _ in given), f"expected {code} every time, got {given}"
+
+
+@then("nothing moved")
+@then("nothing came back")
+def disk_is_as_it_was(machine: Machine, held: Quarantine, disk_before: dict[Path, bytes]) -> None:
+    # The whole machine, the Trash and the record in it, byte for byte.
+    assert _on_disk(machine.root, held.root) == disk_before
+
+
+@then("nothing was read and no model was asked")
+def nothing_read_no_model(client: TestClient, machine: Machine, answers: list[Any]) -> None:
+    for answer in answers:
+        assert "event:" not in answer.text, f"a survey ran: {answer.text[:200]}"
+    # Sift keeps every folder it has read, and reads before it asks the model. So a
+    # folder it says it never surveyed was neither read nor sent anywhere.
+    reply = client.get("/api/duplicates", params={"root": str(machine.path("Downloads"))})
+    assert reply.status_code == 409, "sift has already read Downloads"
+
+
+@then("node_modules is in the Trash with its line")
+def node_modules_in_the_trash(
+    machine: Machine, held: Quarantine, disk_before: dict[Path, bytes]
+) -> None:
+    original = machine.path(NODE_MODULES)
+    assert not original.exists()
+    lines = [entry for entry in held.held() if entry.original == original]
+    assert len(lines) == 1, f"expected one line for node_modules, found {lines}"
+    in_trash = {
+        path.relative_to(lines[0].held_at): data
+        for path, data in _on_disk(lines[0].held_at).items()
+    }
+    assert in_trash == {
+        path.relative_to(original): data
+        for path, data in disk_before.items()
+        if path.is_relative_to(original)
+    }
+
+
+@when("a website asks for sift's page", target_fixture="pages")
+def website_asks_for_the_page(client: TestClient) -> list[Any]:
+    # FastAPI's /docs can send the same requests, so its two pages count as sift's.
+    in_a_frame = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"}
+    return [client.get(url, headers=in_a_frame) for url in ("/", "/docs", "/redoc")]
+
+
+@then("sift tells the browser that no page may put it in a frame")
+def no_page_may_frame_it(pages: list[Any]) -> None:
+    told = {
+        page.request.url.path: (page.status_code, page.headers.get("content-security-policy"))
+        for page in pages
+    }
+    assert told == dict.fromkeys(("/", "/docs", "/redoc"), (200, "frame-ancestors 'none'"))
