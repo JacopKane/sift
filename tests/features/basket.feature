@@ -58,6 +58,29 @@ Feature: Deciding for yourself what goes
     Then quarantine holds 2 items
     And it reports freeing what the basket held
 
+  Scenario: A folder and something inside it are counted once
+    When I put "Documents/contract-signed.pdf" in the basket
+    And I put "Documents" in the basket
+    And I empty the basket
+    Then it reports freeing the size of "Documents"
+    When I undo
+    Then it still holds everything it held before
+
+  Scenario: Two things whose names differ only in capitals both go
+    Given a file "Sites/blog/Assets/logo.svg" holding "the blog"
+    And a file "Sites/shop/assets/logo.svg" holding "the shop"
+    And the machine has been surveyed
+    When I put "Sites/blog/Assets" in the basket
+    And I put "Sites/shop/assets" in the basket
+    And I empty the basket
+    Then quarantine holds 2 items
+    When I undo
+    Then it still holds everything it held before
+
+  Scenario: The basket can be read while another tab fills it
+    When another tab puts 20,000 things in the basket, and I keep asking how much it holds
+    Then every question had an answer, and the last one counts them all
+
   Scenario: One locked file stays, and the rest of its row moves
     Given ten invoices in Downloads, with "invoice-2023.pdf" in the middle, locked in Finder
     And I survey Downloads itself, and "loose files in Downloads" is judged to rebuild itself

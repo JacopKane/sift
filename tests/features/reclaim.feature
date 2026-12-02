@@ -109,4 +109,84 @@ Feature: Reclaiming space, reversibly
       | USB stick/old photos          | the stick is another disk, and one photo on it is locked     | is on another disk                      |
       | .Trash                        | the Trash itself is in the survey                            | cannot be moved into itself             |
       | Library/Caches                | sift cannot write its record                                 | could not be written down               |
-      | .sift                         | it holds sift's own record                                   | could not be written down               |
+      | Library/Caches                | the disk that holds the record is full                       | could not be written down               |
+      | Library/Caches                | nobody may look into the Trash                               | has no safe place in the Trash          |
+      | .sift                         | it holds sift's own record                                   | holds sift's own record                 |
+      | .sift/manifest.json           | it is sift's own record                                      | holds sift's own record                 |
+
+  Scenario: Stopping sift hard in the middle of an emptying loses nothing
+    Given Downloads with 5,000 loose files, and their row in the basket
+    When I empty it, and sift is killed as soon as the first files are in the Trash
+    Then more than 0 and fewer than 5,000 files have moved
+    And every file is in its old place, or in the Trash with its line
+    When I start sift again and undo
+    Then all 5,000 files are back
+
+  Scenario Outline: Two running sifts wait for each other
+    Given a sift that is emptying 5,000 loose files, and the first ones are in the Trash
+    When <someone else> <does this>
+    Then that waits until the emptying is done
+    And every file is in its old place, or in the Trash with its line
+    And at the end <what I find>
+
+    Examples:
+      | someone else                 | does this            | what I find                                         |
+      | a second sift                | empties node_modules | both emptyings in the record, and Undo returns both |
+      | a second sift                | undoes               | all 5,000 files back, and no line left              |
+      | another tab of the same sift | undoes               | all 5,000 files back, and no line left              |
+
+  Scenario: A basket that two tabs empty at the same time is emptied once
+    Given a sift that is emptying 5,000 loose files, and the first ones are in the Trash
+    When another tab of the same sift puts node_modules in the basket, and empties it too
+    Then that waits until the emptying is done
+    And what the second emptying moved is node_modules, and nothing else was tried twice
+    And every file is in its old place, or in the Trash with its line
+
+  Scenario Outline: Two sifts that both had to wait do not erase each other
+    Given another sift is busy with the record
+    When a sift empties "Library/Caches", another one <does this>, and both have to wait
+    Then both things are in their old place, or in the Trash with their line
+
+    Examples:
+      | does this            |
+      | empties node_modules |
+      | undoes               |
+
+  Scenario: The record of an older sift still works, also while that sift runs
+    Given an older sift moved client-app's "node_modules" to the Trash
+    And this sift then moved "Library/Caches"
+    And the older sift, still running, then moved old-project's "target"
+    When I undo in this sift
+    Then each of the three is back where it was, or the answer says why not
+    And the older sift's own record file is exactly as the older sift left it
+
+  Scenario: When an older record names one place in the Trash twice, the newest line counts
+    Given an older sift moved client-app's "node_modules" to the Trash
+    And the Trash was emptied, and the older sift put another-app's "node_modules" in the same place
+    And npm install made a new "node_modules" in another-app
+    When I undo in this sift
+    Then nothing of another-app's is in client-app, and its old "node_modules" is still in the Trash
+
+  Scenario: A project goes back before what was taken out of it, also from an older record
+    Given an older sift moved another "client-app" to the Trash, and then the Trash was emptied
+    And the older sift moved "Sites/client-app/node_modules", and then "Sites/client-app" to the same place
+    When I undo in this sift
+    Then client-app is back where it was, with its node_modules in it
+
+  Scenario: A broken record of an older sift is left as it is, and sift says so
+    Given an older sift left a record file that is broken
+    When I reclaim "Sites/client-app/node_modules"
+    Then "Sites/client-app/node_modules" is gone from where it was
+    And the receipt says that nothing was taken over from the older record
+    When I undo
+    Then "Sites/client-app/node_modules" is back where it was
+    And the answer to that says it too
+    And the older sift's own record file is exactly as the older sift left it
+
+  Scenario: When sift's own record is broken, nothing moves and nothing is written
+    Given I reclaimed "Sites/old-project/target", and after that sift's record was damaged
+    When I reclaim "Library/Caches"
+    And I undo
+    Then "Library/Caches" is back where it was
+    And "Sites/old-project/target" is gone from where it was
+    And both answers say that the record could not be read, and it is as the damage left it
