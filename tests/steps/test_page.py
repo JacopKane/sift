@@ -297,7 +297,7 @@ def start_the_recorder(recording: Recording) -> Stopped:
 def stops_before_the_first_click(recording: Recording, stopped: Stopped, what_i_read: str) -> None:
     said = {
         "where the Trash is": f"the Trash is at {recording.outside}",
-        "where the record is": f"the record is at {recording.outside / 'manifest.json'}",
+        "where the record is": f"the record is at {recording.outside / 'record.json'}",
         "which words on the page it found": pwd.getpwuid(os.getuid()).pw_name,
         "which folder it refused": f"{recording.home} is not a demo home",
     }[what_i_read]

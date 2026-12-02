@@ -53,9 +53,9 @@ def pretend_environment(home: Path, scratch: Path) -> dict[str, str]:
 # ------------------------------------------------------------------- checks ----
 
 WHERE = """
-from sift.quarantine import MANIFEST, OURS, native_bin
+from sift.quarantine import OURS, RECORD, native_bin
 print(native_bin())
-print(OURS / MANIFEST)
+print(OURS / RECORD)
 """
 """Asks for the two places and no more. Quarantine.native() would create them."""
 

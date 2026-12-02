@@ -6,23 +6,32 @@ passes, the bytes actually moved and actually came back.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import platform
 import shutil
 import stat
-from collections.abc import Iterator
+import subprocess
+import sys
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from threading import Thread
+from typing import IO, Any
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
 from sift.models import ScanNode, Verdict
-from sift.quarantine import Quarantine, Receipt, native_bin
+from sift.quarantine import Quarantine, Receipt, Reclaimed, native_bin
 from sift.survey import survey
 from tests.machine import KB, LOCKED, Machine
+from tests.older_sift.quarantine import Quarantine as OlderQuarantine
 from tests.steps.conftest import (
+    SIFTS_OWN,
     OpenPage,
     layout,
     only_on_a_mac,
@@ -58,28 +67,22 @@ def client_app_is_read_only(machine: Machine) -> None:
     target_fixture="surveyed",
 )
 def stick_is_another_disk(
-    machine: Machine, held: Quarantine, tmp_path_factory: pytest.TempPathFactory
+    machine: Machine, held: Quarantine, empty_disk: Path
 ) -> Iterator[ScanNode]:
-    if shutil.which("hdiutil") is None:
-        pytest.skip("hdiutil is missing, so there is no second disk to mount")
-    image = tmp_path_factory.mktemp("stick") / "stick.dmg"
     stick = machine.path("USB stick")
     locked = stick / "old photos" / "beach.jpg"
-
-    run("hdiutil", "create", "-size", "5m", "-fs", "HFS+", "-volname", "stick", image)
-    run("hdiutil", "attach", image, "-nobrowse", "-mountpoint", stick)
-    try:
-        locked.parent.mkdir()
-        for name in ("attic.jpg", "beach.jpg", "city.jpg"):
-            (locked.parent / name).write_bytes(name.encode() * 1000)
-        run("chflags", "uchg", locked)
-        # Surveyed again, because the stick was not plugged in the first time.
-        yield _survey(machine)
-    finally:
-        run("hdiutil", "detach", "-force", stick)
-        # A copy that should not exist would be locked too, and pytest could then
-        # never clear its old temp folders.
-        run("chflags", "-R", "nouchg", held.root)
+    with _mounted(empty_disk, stick):
+        try:
+            locked.parent.mkdir()
+            for name in ("attic.jpg", "beach.jpg", "city.jpg"):
+                (locked.parent / name).write_bytes(name.encode() * 1000)
+            run("chflags", "uchg", locked)
+            # Surveyed again, because the stick was not plugged in the first time.
+            yield _survey(machine)
+        finally:
+            # A copy that should not exist would be locked too, and pytest could then
+            # never clear its old temp folders.
+            run("chflags", "-R", "nouchg", held.root)
 
 
 @given("the Trash itself is in the survey", target_fixture="surveyed")
@@ -90,18 +93,74 @@ def trash_is_in_the_survey(machine: Machine) -> ScanNode:
     return _survey(machine)
 
 
-@given("sift cannot write its record")
-def record_cannot_be_written(held: Quarantine) -> None:
-    held.manifest_path.write_text("[]", encoding="utf-8")
-    held.manifest_path.chmod(0o444)
+@given("sift cannot write its record", target_fixture="held")
+def record_cannot_be_written(machine: Machine, tmp_path_factory: pytest.TempPathFactory) -> Any:
+    kept_in = tmp_path_factory.mktemp("read-only")
+    held = _with_an_older_line(machine, kept_in / "record.json")
+    kept_in.chmod(0o555)
+    yield held
+    kept_in.chmod(0o755)
+
+
+@given("the disk that holds the record is full", target_fixture="held")
+def record_disk_is_full(
+    machine: Machine, tmp_path_factory: pytest.TempPathFactory, empty_disk: Path
+) -> Iterator[Quarantine]:
+    disk = tmp_path_factory.mktemp("full") / "disk"
+    with _mounted(empty_disk, disk):
+        held = _with_an_older_line(machine, disk / "sift" / "record.json")
+        with open(disk / "everything else", "wb", buffering=0) as filler:
+            for size in (64 * KB, KB, 1):
+                with suppress(OSError):
+                    while filler.write(b"x" * size):
+                        pass
+        yield held
+
+
+def _with_an_older_line(machine: Machine, record: Path) -> Quarantine:
+    """A sift that moved something before, so there is a line to lose."""
+    machine.path(".Trash").mkdir()
+    held = Quarantine(machine.path(".Trash"), record=record)
+    assert held.reclaim(machine.path("Sites/old-project/target")).moved
+    return held
+
+
+@pytest.fixture(scope="session")
+def empty_disk(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The image of a small empty disk. Made once, because making one takes a second."""
+    if shutil.which("hdiutil") is None:
+        pytest.skip("hdiutil is missing, so there is no second disk to mount")
+    image = tmp_path_factory.mktemp("empty-disk") / "disk.dmg"
+    run("hdiutil", "create", "-size", "5m", "-fs", "HFS+", "-volname", "disk", image)
+    return image
+
+
+@contextmanager
+def _mounted(empty_disk: Path, place: Path) -> Iterator[None]:
+    """A small second disk at *place*, with nothing on it yet."""
+    image = place.parent / f"{place.name}.dmg"
+    shutil.copyfile(empty_disk, image)
+    run("hdiutil", "attach", image, "-nobrowse", "-mountpoint", place)
+    try:
+        yield
+    finally:
+        run("hdiutil", "detach", "-force", place)
+
+
+@given("nobody may look into the Trash")
+def nobody_may_look_into_the_trash(machine: Machine) -> None:
+    machine.path(".Trash").mkdir(mode=0o000)
 
 
 @given("it holds sift's own record", target_fixture="surveyed")
+@given("it is sift's own record", target_fixture="surveyed")
 def it_holds_the_record(machine: Machine) -> ScanNode:
-    # Written by an earlier sift, so the one under test starts without having read
-    # it, and there is an older line to lose.
-    earlier = Quarantine(machine.path(".Trash"), record=machine.path(".sift/manifest.json"))
-    assert earlier.reclaim(machine.path("Sites/old-project/target")).moved
+    # One line of an older sift and one of this one, so there is a line to lose in both.
+    trash, ours = machine.path(".Trash"), machine.path(".sift")
+    older = OlderQuarantine(trash, record=ours / "manifest.json")
+    assert older.reclaim(machine.path("Sites/old-project/target")).moved
+    earlier = Quarantine(trash, record=ours / "record.json")
+    assert earlier.reclaim(machine.path("Sites/client-app/node_modules")).moved
     return _survey(machine)
 
 
@@ -221,7 +280,7 @@ def surveyed_before(open_page: OpenPage) -> dict[str, int]:
 def everything_is_back(open_page: OpenPage, held: Quarantine) -> None:
     assert layout(open_page.root) == open_page.before
     assert held.held() == []
-    assert [slot.name for slot in held.root.iterdir()] == ["manifest.json"]
+    assert {slot.name for slot in held.root.iterdir()} <= SIFTS_OWN
 
 
 @given('a project "app" with a big "logs" folder and "config/local/keep.txt"')
@@ -422,6 +481,408 @@ def _untouched_behind_the_link(app: Path, held: Quarantine, elsewhere: Path) -> 
     assert set(_lines(held)) == {app / name for name in ("README.md", "src", "logs")}
 
 
+# ------------------------------------------------ killed, or two at the same time ----
+
+
+class SiftOfItsOwn(OpenPage):
+    """A sift in its own process, and the page it shows of Downloads."""
+
+    def __init__(self, machine: Machine, held: Quarantine) -> None:
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "tests.own_process", machine.root, held.root],
+            cwd=Path(__file__).parents[2],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        super().__init__(httpx2.Client(timeout=60), held, machine.path("Downloads"))
+        self.answer: httpx2.Response | None = None
+        self.emptying = Thread(target=self._press_empty)
+
+    def wait_until_it_listens(self) -> None:
+        assert self.process.stdout is not None
+        self.client.base_url = f"http://127.0.0.1:{int(self.process.stdout.readline())}"
+
+    def judge(self, judged: Sequence[str]) -> dict[str, Any]:
+        says = {"root": str(self.root), "judged": judged}
+        answer = self.client.post("/judged-by-hand", json=says)
+        assert answer.status_code == 200, answer.text
+        return dict(answer.json())
+
+    def _press_empty(self) -> None:
+        # No answer comes when sift is killed, and that is what one scenario does.
+        with suppress(httpx2.TransportError):
+            self.answer = self.client.post("/api/basket/empty", params={"root": str(self.root)})
+
+    def empty_until_the_first_files_moved(self) -> None:
+        self.emptying.start()
+        while len(self.still_in_place()) == 5000 and self.emptying.is_alive():
+            time.sleep(0.001)
+
+    def still_in_place(self) -> list[str]:
+        return os.listdir(self.root)
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.communicate()
+        if self.emptying.ident:
+            self.emptying.join()
+        self.client.close()
+
+
+@given(
+    "Downloads with 5,000 loose files, and their row in the basket",
+    target_fixture="first_sift",
+)
+def five_thousand_loose_files(machine: Machine, held: Quarantine) -> Iterator[SiftOfItsOwn]:
+    # Started first, so that it gets ready while the files are written.
+    first_sift = SiftOfItsOwn(machine, held)
+    try:
+        downloads = machine.path("Downloads")
+        small_enough_to_be_loose(downloads)
+        for number in range(5000 - len(os.listdir(downloads))):
+            (downloads / f"report-{number:04d}.txt").write_bytes(b"the only copy of %d" % number)
+        first_sift.wait_until_it_listens()
+        first_sift.survey(judged=["loose files in Downloads"])
+        first_sift.put_row_in_basket("loose files in Downloads")
+        yield first_sift
+    finally:
+        first_sift.stop()
+
+
+@when("I empty it, and sift is killed as soon as the first files are in the Trash")
+def empty_and_kill(first_sift: SiftOfItsOwn) -> None:
+    first_sift.empty_until_the_first_files_moved()
+    first_sift.stop()
+
+
+@then("more than 0 and fewer than 5,000 files have moved")
+def some_files_have_moved(first_sift: SiftOfItsOwn) -> None:
+    assert 0 < 5000 - len(first_sift.still_in_place()) < 5000
+
+
+@then("every file is in its old place, or in the Trash with its line")
+def every_file_is_somewhere(first_sift: SiftOfItsOwn, held: Quarantine) -> None:
+    now, in_trash = layout(first_sift.root), layout(held.root)
+    through_its_line = {
+        str(line.original.relative_to(first_sift.root)): in_trash.get(
+            str(line.held_at.relative_to(held.root))
+        )
+        for line in held.held()
+        if first_sift.root in line.original.parents
+    }
+    lost = [
+        name
+        for name, was in first_sift.before.items()
+        if was not in (now.get(name), through_its_line.get(name))
+    ]
+    assert not lost, f"{len(lost)} files are in neither place, such as {lost[:3]}"
+
+
+@when("I start sift again and undo")
+def start_again_and_undo(client: TestClient) -> None:
+    assert client.post("/api/undo").status_code == 200
+
+
+@then("all 5,000 files are back")
+def all_files_are_back(first_sift: SiftOfItsOwn) -> None:
+    assert len(first_sift.still_in_place()) == 5000
+    assert layout(first_sift.root) == first_sift.before
+
+
+@given(
+    "a sift that is emptying 5,000 loose files, and the first ones are in the Trash",
+    target_fixture="first_sift",
+)
+def a_sift_that_is_emptying(
+    machine: Machine, held: Quarantine, second_sift: OpenPage
+) -> Iterator[SiftOfItsOwn]:
+    for first_sift in five_thousand_loose_files(machine, held):
+        first_sift.empty_until_the_first_files_moved()
+        yield first_sift
+
+
+@pytest.fixture
+def second_sift(client: TestClient, held: Quarantine, machine: Machine) -> OpenPage:
+    """This process, with node_modules already in its basket, so it is quick to come."""
+    page = OpenPage(client, held, machine.path("Sites/client-app"))
+    page.survey(judged=[])
+    assert page.take(page.root / "node_modules", taking="folder").status_code == 200
+    return page
+
+
+@when("a second sift empties node_modules", target_fixture="second_answer")
+def second_sift_empties(first_sift: SiftOfItsOwn, second_sift: OpenPage) -> dict[str, Any]:
+    return _while_emptying(first_sift, second_sift, "/api/basket/empty")
+
+
+@when("a second sift undoes", target_fixture="second_answer")
+def second_sift_undoes(first_sift: SiftOfItsOwn, second_sift: OpenPage) -> dict[str, Any]:
+    return _while_emptying(first_sift, second_sift, "/api/undo")
+
+
+@when("another tab of the same sift undoes", target_fixture="second_answer")
+def another_tab_undoes(first_sift: SiftOfItsOwn) -> dict[str, Any]:
+    return _while_emptying(first_sift, first_sift, "/api/undo")
+
+
+@when(
+    "another tab of the same sift puts node_modules in the basket, and empties it too",
+    target_fixture="second_answer",
+)
+def another_tab_empties_too(first_sift: SiftOfItsOwn, machine: Machine) -> dict[str, Any]:
+    page = OpenPage(first_sift.client, first_sift.held, machine.path("Sites/client-app"))
+    assert "event: done" in page.client.get("/api/survey", params={"root": str(page.root)}).text
+    taken = page.take(page.root / "node_modules", taking="folder")
+    assert taken.status_code == 200, taken.text
+    return _while_emptying(first_sift, page, "/api/basket/empty")
+
+
+@then("what the second emptying moved is node_modules, and nothing else was tried twice")
+def second_moved_only_node_modules(second_answer: dict[str, Any], machine: Machine) -> None:
+    assert second_answer["moved"] == [str(machine.path("Sites/client-app/node_modules"))]
+
+
+def _while_emptying(first: SiftOfItsOwn, second: OpenPage, press: str) -> dict[str, Any]:
+    assert 0 < len(first.still_in_place()) < 5000, "the emptying is not in its middle"
+    answer = second.client.post(press, params={"root": str(second.root)})
+    stayed_until_then = len(first.still_in_place())
+    assert answer.status_code == 200, answer.text
+    return {**answer.json(), "stayed_until_then": stayed_until_then}
+
+
+@then("that waits until the emptying is done")
+def that_waited(first_sift: SiftOfItsOwn, second_answer: dict[str, Any]) -> None:
+    assert second_answer["refused"] == []
+    if "restored" in second_answer:
+        assert len(second_answer["restored"]) == 5000, "it did not wait for all of them"
+    else:
+        assert second_answer["stayed_until_then"] == 0, "it did not wait for the first one"
+    first_sift.emptying.join()
+    assert first_sift.answer is not None
+    emptied = first_sift.answer.json()
+    assert len(emptied["moved"]) == 5000 and emptied["refused"] == []
+
+
+@then("at the end both emptyings in the record, and Undo returns both")
+def both_in_the_record(
+    first_sift: SiftOfItsOwn, second_sift: OpenPage, held: Quarantine, client: TestClient
+) -> None:
+    lines = held.held()
+    node_modules = second_sift.root / "node_modules"
+    assert {entry.original for entry in lines} == {
+        node_modules,
+        *(first_sift.root / name for name in first_sift.before if name != "."),
+    }
+    by_emptying = {entry.original == node_modules: entry.emptying for entry in lines}
+    assert len({entry.emptying for entry in lines}) == 2, by_emptying
+    assert client.post("/api/undo").json()["refused"] == []
+    assert layout(second_sift.root) == second_sift.before
+    all_back_and_no_line(first_sift, held)
+
+
+@then("at the end all 5,000 files back, and no line left")
+def all_back_and_no_line(first_sift: SiftOfItsOwn, held: Quarantine) -> None:
+    all_files_are_back(first_sift)
+    assert held.held() == []
+    assert {slot.name for slot in held.root.iterdir()} <= SIFTS_OWN
+
+
+@given("another sift is busy with the record", target_fixture="busy")
+def another_sift_is_busy(held: Quarantine) -> Iterator[IO[str]]:
+    with open(held.lock_path, "a") as busy:
+        fcntl.flock(busy, fcntl.LOCK_EX)
+        yield busy
+
+
+@when(
+    parsers.parse('a sift empties "Library/Caches", another one {does}, and both have to wait'),
+    target_fixture="both_things",
+)
+def two_sifts_wait(machine: Machine, held: Quarantine, busy: IO[str], does: str) -> list[Path]:
+    caches, node_modules = (
+        machine.path(name) for name in ("Library/Caches", "Sites/client-app/node_modules")
+    )
+    other = Quarantine(held.root)
+    both = [
+        Thread(target=Quarantine(held.root).reclaim, args=[caches]),
+        Thread(target=other.reclaim, args=[node_modules])
+        if does == "empties node_modules"
+        else Thread(target=other.undo),
+    ]
+    for sift in both:
+        sift.start()
+        # Long enough to get as far as it can, so that they also wait in this order.
+        time.sleep(0.2)
+    assert caches.exists() and node_modules.exists(), "they did not wait"
+    fcntl.flock(busy, fcntl.LOCK_UN)
+    for sift in both:
+        sift.join()
+    return [caches, node_modules]
+
+
+@then("both things are in their old place, or in the Trash with their line")
+def both_are_somewhere(both_things: list[Path], held: Quarantine) -> None:
+    with_a_line = {line.original for line in held.held() if line.held_at.exists()}
+    assert [thing for thing in both_things if not thing.exists()] == [
+        thing for thing in both_things if thing in with_a_line
+    ]
+
+
+# ------------------------------------------------------ the record of an older sift ----
+
+
+@pytest.fixture
+def older(machine: Machine, held: Quarantine) -> OlderQuarantine:
+    """An older sift that keeps running, with the same Trash and its own record."""
+    return OlderQuarantine(held.root)
+
+
+@given('an older sift moved client-app\'s "node_modules" to the Trash', target_fixture="three")
+def older_moved_node_modules(machine: Machine, older: OlderQuarantine) -> dict[Path, Any]:
+    three = [
+        machine.path(name)
+        for name in ("Sites/client-app/node_modules", "Library/Caches", "Sites/old-project/target")
+    ]
+    before = {path: layout(path) for path in three}
+    assert older.reclaim(three[0]).moved
+    return before
+
+
+@given('this sift then moved "Library/Caches"')
+def this_sift_moved_caches(machine: Machine, held: Quarantine) -> None:
+    assert held.reclaim(machine.path("Library/Caches")).moved
+
+
+@given('the older sift, still running, then moved old-project\'s "target"')
+def older_moved_target(machine: Machine, older: OlderQuarantine) -> None:
+    assert older.reclaim(machine.path("Sites/old-project/target")).moved
+
+
+@when("I undo in this sift", target_fixture="undone")
+def undo_in_this_sift(held: Quarantine, left_by_older: bytes) -> Receipt:
+    return held.undo()
+
+
+@pytest.fixture
+def left_by_older(older: OlderQuarantine) -> bytes:
+    """The older record as it was when a step first asked."""
+    return older.manifest_path.read_bytes()
+
+
+@then("each of the three is back where it was, or the answer says why not")
+def each_of_the_three(three: dict[Path, Any], undone: Receipt, held: Quarantine) -> None:
+    assert undone.refused == [], "nothing is in the way, so there is no why not"
+    assert {path: layout(path) for path in three} == three
+    # And they do not come up again from the older record, which still names two.
+    assert held.held() == []
+    assert held.undo() == Receipt()
+
+
+@then("the older sift's own record file is exactly as the older sift left it")
+def older_record_untouched(older: OlderQuarantine, left_by_older: bytes) -> None:
+    assert older.manifest_path.read_bytes() == left_by_older
+
+
+@given(
+    'the Trash was emptied, and the older sift put another-app\'s "node_modules" in the same place',
+    target_fixture="in_trash",
+)
+def older_used_a_place_twice(machine: Machine, older: OlderQuarantine) -> Path:
+    (first,) = older.held()
+    shutil.rmtree(first.held_at)
+    another = machine.path("Sites/another-app/node_modules")
+    another.mkdir(parents=True)
+    (another / "theirs.js").write_bytes(b"of another-app")
+    (moved,) = older.reclaim(another).moved
+    assert moved.held_at == first.held_at
+    return moved.held_at
+
+
+@given('npm install made a new "node_modules" in another-app')
+def npm_install_in_another_app(machine: Machine) -> None:
+    machine.path("Sites/another-app/node_modules/new").mkdir(parents=True)
+
+
+@then(
+    'nothing of another-app\'s is in client-app, and its old "node_modules" is still in the Trash'
+)
+def nothing_in_client_app(machine: Machine, in_trash: Path, held: Quarantine) -> None:
+    assert not machine.path("Sites/client-app/node_modules").exists()
+    assert (in_trash / "theirs.js").read_bytes() == b"of another-app"
+    assert [entry.held_at for entry in held.held()] == [in_trash]
+
+
+@given('an older sift moved another "client-app" to the Trash, and then the Trash was emptied')
+def older_moved_another_client_app(machine: Machine, older: OlderQuarantine) -> None:
+    another = machine.path("Archive/client-app")
+    another.mkdir(parents=True)
+    (moved,) = older.reclaim(another).moved
+    shutil.rmtree(moved.held_at)
+
+
+@given(
+    'the older sift moved "Sites/client-app/node_modules", and then "Sites/client-app" '
+    "to the same place",
+    target_fixture="client_app_before",
+)
+def older_moved_both(machine: Machine, older: OlderQuarantine) -> dict[str, Any]:
+    client_app = machine.path("Sites/client-app")
+    before = layout(client_app)
+    places = [
+        older.reclaim(path).moved[0].held_at for path in (client_app / "node_modules", client_app)
+    ]
+    assert places[1] == older.held()[0].held_at != places[0]
+    return before
+
+
+@then("client-app is back where it was, with its node_modules in it")
+def client_app_is_back(
+    machine: Machine, client_app_before: dict[str, Any], undone: Receipt
+) -> None:
+    assert undone.refused == []
+    assert layout(machine.path("Sites/client-app")) == client_app_before
+
+
+@given("an older sift left a record file that is broken")
+def older_record_is_broken(older: OlderQuarantine) -> None:
+    older.manifest_path.write_text('[{"original": "/Users/', encoding="utf-8")
+
+
+@then("the receipt says that nothing was taken over from the older record")
+def receipt_says_older_is_broken(
+    receipt: Receipt, older: OlderQuarantine, left_by_older: bytes
+) -> None:
+    (why,) = receipt.refused
+    assert str(older.manifest_path) in why and "nothing was taken over" in why
+
+
+@then("the answer to that says it too")
+def undo_says_older_is_broken(
+    undone: Receipt, older: OlderQuarantine, left_by_older: bytes
+) -> None:
+    receipt_says_older_is_broken(undone, older, left_by_older)
+
+
+@given(
+    'I reclaimed "Sites/old-project/target", and after that sift\'s record was damaged',
+    target_fixture="damaged",
+)
+def own_record_is_damaged(machine: Machine, held: Quarantine) -> Path:
+    assert held.reclaim(machine.path("Sites/old-project/target")).moved
+    record = held.root / "record.json"
+    record.write_bytes(record.read_bytes()[:40])
+    return record
+
+
+@then("both answers say that the record could not be read, and it is as the damage left it")
+def both_say_it_could_not_be_read(receipt: Receipt, undone: Receipt, damaged: Path) -> None:
+    for answer in (receipt, undone):
+        assert answer.moved == []
+        assert "record" in answer.refused[0] and "could not be read" in answer.refused[0]
+    assert len(damaged.read_bytes()) == 40
+
+
 # ------------------------------------------------------------------ the rest ----
 
 
@@ -483,17 +944,17 @@ def every_file_is_still_there(
 
 @then("no copy of it is in the Trash")
 def no_copy_in_the_trash(held: Quarantine, taken: Path) -> None:
+    # One scenario closes the Trash. What is in it has to be seen all the same.
+    held.root.chmod(0o700)
     copies = [slot for slot in held.root.iterdir() if slot.name.endswith(f"-{taken.name}")]
     assert not copies, f"{taken} stayed, and {copies} is in the Trash as well"
 
 
 @then("the record has no line for it")
-def record_has_no_line(held: Quarantine, taken: Path) -> None:
-    # What it would write next counts too. A line kept in memory for something
-    # that stayed would reach the record with the next thing that moves.
-    lines = [entry for entry in [*held.held(), *held._cached()] if entry.original == taken]
-    assert not lines, f"{taken} never moved, and the record says it did"
-    assert held._cached() == held.held(), "the next thing that moves would erase older lines"
+def record_has_no_line(held: Quarantine, taken: Path, lines_before: list[Reclaimed]) -> None:
+    lines = held.held()
+    assert taken not in [entry.original for entry in lines], f"{taken} never moved"
+    assert lines == lines_before, "nothing moved, and the record is not what it was"
 
 
 @then(parsers.parse("the receipt says in words that it {reason}"))

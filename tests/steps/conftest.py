@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.callbacks import BaseCallbackHandler
@@ -19,12 +20,12 @@ from pytest_bdd import given, parsers, then, when
 from sift.api import create_app
 from sift.basket import Basket, item_for
 from sift.classify import classify
-from sift.classify.classifier import _Judgement, answers_from
 from sift.config import settings
 from sift.models import Classification, ScanNode, Verdict
-from sift.quarantine import Quarantine, Receipt
+from sift.quarantine import Quarantine, Receipt, Reclaimed
 from sift.survey import candidates_for_model, survey
 from tests import machine as machine_module
+from tests.by_hand import judge_by_hand
 from tests.machine import Machine
 
 
@@ -51,6 +52,10 @@ def pytest_bdd_apply_tag(tag: str, function: Callable[..., None]) -> bool | None
         pytest.mark.skip(reason="a person has to do this one")(pytest.mark.person(function))
         return True
     return None
+
+
+SIFTS_OWN = {"manifest.json", "record.json", "record.lock"}
+"""What sift keeps in a bin of its own, next to the things it holds."""
 
 
 # --------------------------------------------------------------- helpers ----
@@ -159,7 +164,7 @@ def held(machine: Machine, beside: Path) -> Quarantine:
         # stays outside it, as it does on a real Mac, and in the machine's own
         # .sift folder when the scenario made one.
         ours = machine.path(".sift")
-        return Quarantine(trash, record=(ours if ours.exists() else beside) / "manifest.json")
+        return Quarantine(trash, record=(ours if ours.exists() else beside) / "record.json")
     return Quarantine(beside)
 
 
@@ -180,6 +185,12 @@ def contents_before(machine: Machine) -> dict[Path, bytes]:
 @pytest.fixture
 def sizes_before(contents_before: dict[Path, bytes]) -> dict[str, int]:
     return {str(path): len(contents) for path, contents in contents_before.items()}
+
+
+@pytest.fixture
+def lines_before(held: Quarantine) -> list[Reclaimed]:
+    """The record as it was when a step first asked, so ask before anything moves."""
+    return held.held()
 
 
 @pytest.fixture
@@ -228,41 +239,26 @@ def layout(folder: Path) -> dict[str, tuple[int, int, bytes | str]]:
 class OpenPage:
     """The page with one survey on it, and the presses a person can make there."""
 
-    def __init__(self, client: TestClient, held: Quarantine, root: Path) -> None:
+    def __init__(self, client: httpx2.Client, held: Quarantine, root: Path) -> None:
         self.client, self.held, self.root = client, held, root
         self.payload: dict[str, Any] = {}
         self.before: dict[str, tuple[int, int, bytes | str]] = {}
 
     def survey(self, judged: Sequence[str]) -> None:
-        """Survey for real, then judge the candidates with these labels by hand.
-
-        The verdicts are written by hand because no model is asked. They go through
-        the code that reads a real reply and the function that stores a real one.
-        """
+        """Survey for real, then judge the candidates with these labels by hand."""
         response = self.client.get("/api/survey", params={"root": str(self.root)})
         assert "event: done" in response.text, response.text
-        surveys = self.client.app.state.surveys  # type: ignore[attr-defined]
-        tree = surveys.trees[str(self.root)]
-        candidates = [c for c in candidates_for_model(tree) if c.label in judged]
-        assert sorted(c.label for c in candidates) == sorted(judged), (
-            f"the survey did not ask about exactly {judged}"
-        )
-        reply = [
-            _Judgement(
-                path=str(candidate.path),
-                verdict=Verdict.REGENERABLE,
-                reason="judged by hand",
-                restore="download it again",
-            )
-            for candidate in candidates
-        ]
-        plan = surveys.keep(str(self.root), tree, answers_from(reply, candidates))
-        self.show(plan.model_dump(mode="json"), {})
+        told = self.judge(judged)
+        self.show(told["plan"], {})
         self.first_totals = {
-            "total": plan.surveyed_bytes,
-            "reclaimable": plan.reclaimable_bytes,
-            "map": tree.size_bytes,
+            "total": told["plan"]["surveyed_bytes"],
+            "reclaimable": told["plan"]["reclaimable_bytes"],
+            "map": told["map"],
         }
+
+    def judge(self, judged: Sequence[str]) -> dict[str, Any]:
+        surveys = self.client.app.state.surveys  # type: ignore[attr-defined]
+        return judge_by_hand(surveys, str(self.root), judged)
 
     def show(self, plan: dict[str, Any], chart: dict[str, Any]) -> None:
         self.plan, self.chart = plan, chart
@@ -394,12 +390,14 @@ def i_empty_the_basket(
     basket: Basket,
     held: Quarantine,
     sizes_before: dict[str, int],
+    lines_before: list[Reclaimed],
     open_page: OpenPage | None,
 ) -> Receipt:
     if open_page is not None:
         return open_page.empty()
-    # sizes_before is asked for here so that it is measured now. Left to the step
-    # that checks it, it was first measured after undo and agreed with anything.
+    # sizes_before and lines_before are asked for here so that they are measured now.
+    # Left to the step that checks it, the first was measured after undo and agreed
+    # with anything.
     return basket.empty_into(held)
 
 
@@ -458,7 +456,7 @@ def still_holds_everything(machine: Machine, sizes_before: dict[str, int]) -> No
 @then("quarantine is empty")
 def quarantine_is_empty(held: Quarantine) -> None:
     assert held.held() == []
-    leftovers = [slot for slot in held.root.iterdir() if slot.name != "manifest.json"]
+    leftovers = [slot for slot in held.root.iterdir() if slot.name not in SIFTS_OWN]
     assert not leftovers, f"quarantine still holds {leftovers}"
 
 

@@ -11,36 +11,30 @@ what is about to happen is legible right up to the moment it does.
 from __future__ import annotations
 
 from pathlib import Path
-
-from pydantic import BaseModel, Field
+from threading import Lock
 
 from sift.models import Plan, PlanItem, ScanNode, Verdict
 from sift.plan import nodes_by_path, opened_and_pieces
-from sift.quarantine import Part, Quarantine, Receipt
+from sift.quarantine import Part, Quarantine, Receipt, Wanted
 
 
-class Item(BaseModel):
-    path: Path
+class Item(Wanted):
     size_bytes: int
-    verdict: Verdict | None = None
-    part: Part | None = None
-    """What goes when the folder at *path* itself stays. None takes it whole."""
-
-    surveyed_folders: list[Path] = Field(default_factory=list)
-    """The folders the survey walked through to get to *path*, all of them real then."""
 
 
 class Basket:
     def __init__(self) -> None:
         self._items: dict[Path, Item] = {}
+        self._emptying = Lock()
 
     @property
     def items(self) -> list[Item]:
-        return sorted(self._items.values(), key=lambda item: item.size_bytes, reverse=True)
+        # Copied in one step, because another tab can add one meanwhile.
+        return sorted(list(self._items.values()), key=lambda item: item.size_bytes, reverse=True)
 
     @property
     def total_bytes(self) -> int:
-        return sum(item.size_bytes for item in self._items.values())
+        return sum(item.size_bytes for item in self.items)
 
     def add(self, item: Item) -> None:
         """Take one in. Anything the survey judged can go in, whatever it judged."""
@@ -57,27 +51,18 @@ class Basket:
 
         One item failing must not strand the rest. A basket of sixty screenshots
         that stops at the eleventh because one had already been moved leaves the
-        person with a half-done job and no idea which half — so each is attempted
-        on its own and whatever refused is reported.
+        person with a half-done job and no idea which half — so whatever refused is
+        reported, and the others go.
         """
-        moved, freed, refused = [], 0, []
-        for item in self.items:
-            try:
-                outcome = quarantine.reclaim(
-                    item.path,
-                    verdict=item.verdict,
-                    part=item.part,
-                    surveyed_folders=item.surveyed_folders,
-                )
-            except OSError as failure:
-                refused.append(f"{item.path}: {failure}")
-                continue
-            moved.extend(outcome.moved)
-            freed += outcome.freed_bytes
-            refused.extend(outcome.refused)
-
-        self.clear()
-        return Receipt(moved=moved, freed_bytes=freed, refused=refused)
+        # From reading the basket to forgetting it, or two tabs would both take it.
+        with self._emptying:
+            items = self.items
+            receipt = quarantine.reclaim_all(items)
+            # Only these. What another tab picked meanwhile was not part of it.
+            for item in items:
+                if self._items.get(item.path) is item:
+                    self.remove(item.path)
+            return receipt
 
 
 def item_for_row(tree: ScanNode, plan: Plan | None, path: Path, size_bytes: int | None) -> Item:

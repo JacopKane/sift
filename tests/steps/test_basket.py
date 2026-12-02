@@ -5,10 +5,11 @@ from __future__ import annotations
 import stat
 from collections.abc import Iterator
 from pathlib import Path
+from threading import Thread
 
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from sift.basket import Basket
+from sift.basket import Basket, Item
 from sift.models import Verdict
 from sift.quarantine import Quarantine, Receipt
 from tests.machine import Machine
@@ -69,6 +70,25 @@ def reports_freeing_the_basket(receipt: Receipt) -> None:
 
 
 # ------------------------------------------------ one file locked in Finder ----
+
+
+@when(
+    "another tab puts 20,000 things in the basket, and I keep asking how much it holds",
+    target_fixture="answers",
+)
+def read_while_it_fills(basket: Basket, machine: Machine) -> list[int]:
+    things = [Item(path=machine.path(str(number)), size_bytes=1) for number in range(20_000)]
+    other_tab = Thread(target=list, args=[map(basket.add, things)])
+    other_tab.start()
+    answers = []
+    while other_tab.is_alive():
+        answers.append(basket.total_bytes)
+    return [*answers, basket.total_bytes]
+
+
+@then("every question had an answer, and the last one counts them all")
+def every_question_had_an_answer(answers: list[int]) -> None:
+    assert answers == sorted(answers) and answers[-1] == 20_000
 
 
 @given(
