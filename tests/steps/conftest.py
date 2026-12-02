@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,21 @@ def machine(tmp_path: Path) -> Iterator[Machine]:
     built = machine_module.build(root)
     yield built
     machine_module.unlock(root)
+
+
+def pytest_bdd_apply_tag(tag: str, function: Callable[..., None]) -> bool | None:
+    """What the tags in the feature files mean to pytest.
+
+    A browser scenario carries one tag, and this is where it also becomes slow, so
+    nobody has to remember both. Any other tag is left to pytest-bdd.
+    """
+    if tag == "browser":
+        pytest.mark.slow(pytest.mark.browser(function))
+        return True
+    if tag == "person":
+        pytest.mark.skip(reason="a person has to do this one")(pytest.mark.person(function))
+        return True
+    return None
 
 
 # --------------------------------------------------------------- helpers ----

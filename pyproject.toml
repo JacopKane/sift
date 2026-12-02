@@ -32,6 +32,7 @@ dev = [
     "pre-commit>=4.0",
     "types-PyYAML>=6.0",
     "httpx2>=2.10.0",
+    "playwright>=1.65.3",
 ]
 
 [build-system]
@@ -48,6 +49,8 @@ testpaths = ["tests"]
 bdd_features_base_dir = "tests/features"
 markers = [
     "slow: filesystem-heavy or end-to-end scenarios; excluded from the pre-commit hook",
+    "browser: clicks the real page in a real browser; also slow, and needs no model key",
+    "person: needs a person at the machine; always skipped",
 ]
 addopts = "-ra --strict-markers --strict-config"
 asyncio_mode = "auto"
