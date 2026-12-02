@@ -9,7 +9,8 @@
 #   "*"           globs within a single path segment
 #
 # requires_sibling guards generic names. `target` is build output when a Cargo.toml
-# sits beside it, and somebody's actual folder when it doesn't.
+# sits beside it, and somebody's actual folder when it doesn't. With a list, any one
+# of the names is enough.
 
 rules:
   # ---------------------------------------------- installed dependencies ----
@@ -52,13 +53,33 @@ rules:
     restore: cannot be rebuilt once a release is shipped
     restore_time: null
 
+  # No Apple page was found that names this path, only https://nshipster.com/simctl/
+  - id: ios-simulators
+    label: iOS simulators, app data
+    match: "~/Library/Developer/CoreSimulator/Devices"
+    verdict: review
+    restore: make the simulators again
+    restore_time: null
+
+  # https://docs.gradle.org/current/userguide/directory_layout.html
   - id: gradle-build
     label: Gradle build output
     match: "**/build"
-    requires_sibling: build.gradle
+    requires_sibling: [build.gradle, build.gradle.kts]
     verdict: regenerable
     restore: ./gradlew build
     restore_time: ~3 min
+
+  # Next.js "takes ownership" of this folder and sometimes deletes its contents.
+  # https://nextjs.org/docs/app/api-reference/config/next-config-js/distDir
+  # The config names are CONFIG_FILES in its packages/next/src/shared/lib/constants.ts.
+  - id: next-build
+    label: Next.js build output
+    match: "**/.next"
+    requires_sibling: [next.config.js, next.config.mjs, next.config.ts, next.config.mts]
+    verdict: regenerable
+    restore: npm run build
+    restore_time: null
 
   # --------------------------------------------------- package manager caches ----
   - id: npm-cache
@@ -95,6 +116,67 @@ rules:
     verdict: regenerable
     restore: brew cleanup already discards these
     restore_time: ~2 min
+
+  # Review, because the files of tools installed with "pnpm add -g" live in here, and
+  # "pnpm install" in a project does not bring those back.
+  # https://pnpm.io/settings/store#storedir
+  # https://pnpm.io/global-packages#directory-layout
+  - id: pnpm-store
+    label: pnpm store, global tools
+    match: "~/Library/pnpm/store"
+    verdict: review
+    restore: pnpm install
+    restore_time: null
+
+  # Never the whole of ~/.gradle, which also holds gradle.properties and init scripts
+  # that a person wrote. Gradle itself deletes what it has not used for a while in here.
+  # https://docs.gradle.org/current/userguide/directory_layout.html
+  - id: gradle-caches
+    label: Gradle caches
+    match: "~/.gradle/caches"
+    verdict: regenerable
+    restore: the next Gradle build
+    restore_time: null
+
+  # https://go.dev/ref/mod#go-clean-modcache
+  # https://go.dev/ref/mod#go-mod-download
+  - id: go-modules
+    label: Go module cache
+    match: "~/go/pkg/mod"
+    verdict: regenerable
+    restore: go mod download
+    restore_time: null
+
+  # The star covers ~/miniconda3, ~/anaconda3 and ~/miniforge3, and conda-meta shows that
+  # the folder is a conda installation. Review, because conda warns that removing all
+  # packages breaks environments that are symlinked to them.
+  # https://docs.conda.io/projects/conda/en/stable/commands/clean.html
+  # https://docs.conda.io/projects/conda/en/stable/user-guide/configuration/settings.html
+  - id: conda-pkgs
+    label: conda packages, may be in use
+    match: "~/*/pkgs"
+    requires_sibling: conda-meta
+    verdict: review
+    restore: conda downloads it again
+    restore_time: null
+
+  # ---------------------------------------------------------------- AI models ----
+  # https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables
+  - id: hugging-face
+    label: Hugging Face and its login
+    match: "~/.cache/huggingface"
+    verdict: review
+    restore: download the models again
+    restore_time: null
+
+  # "ollama create" writes a person's own models next to the downloaded ones.
+  # https://docs.ollama.com/faq and https://docs.ollama.com/modelfile
+  - id: ollama-models
+    label: Ollama models, yours too
+    match: "~/.ollama/models"
+    verdict: review
+    restore: ollama pull
+    restore_time: null
 
   # ------------------------------------------------------ application caches ----
   - id: user-caches

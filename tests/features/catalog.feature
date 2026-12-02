@@ -88,3 +88,27 @@ Feature: Recognising what a directory is
     And the candidate "Downloads" leaves out "screen-recording-2024-11-14.mp4"
     And the candidate "Downloads" reports its largest files
     And the candidate "Downloads" reports which extensions fill it
+
+  Scenario Outline: A known cache is named by the rules, without the model
+    Given a home with the files of <tool> in "<path>"
+    When I survey the machine
+    Then its row says "<verdict>", and the way back is "<way back>"
+    And no model was asked
+
+    Examples:
+      | tool           | path                                    | verdict          | way back                  |
+      | pnpm           | Library/pnpm/store                      | needs a decision | pnpm install              |
+      | Gradle         | .gradle/caches                          | rebuilds itself  | the next Gradle build     |
+      | Go             | go/pkg/mod                              | rebuilds itself  | go mod download           |
+      | Next.js        | Sites/client-app/.next                  | rebuilds itself  | npm run build             |
+      | Hugging Face   | .cache/huggingface                      | needs a decision | download the models again |
+      | Ollama         | .ollama/models                          | needs a decision | ollama pull               |
+      | conda          | miniconda3/pkgs                         | needs a decision | conda downloads it again  |
+      | iOS simulators | Library/Developer/CoreSimulator/Devices | needs a decision | make the simulators again |
+
+  Scenario: A rule names exactly what it means
+    Given a Kotlin project with "build.gradle.kts" and a "build" folder
+    And a folder two levels below a place that a rule names with one star
+    When I survey the machine
+    Then the Gradle rule names that "build" folder
+    And the rule with the star does not name the folder two levels down

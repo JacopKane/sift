@@ -25,7 +25,7 @@ class CatalogRule(BaseModel):
     verdict: Verdict
     restore: str | None = None
     restore_time: str | None = None
-    requires_sibling: str | None = None
+    requires_sibling: str | list[str] | None = None
 
 
 class Catalog:
@@ -55,16 +55,24 @@ class Catalog:
             return True
         # Generic names only count when their marker is beside them: `target` is
         # build output next to a Cargo.toml, and somebody's folder without one.
+        # Some tools accept several names for that marker, and any one will do.
+        markers = rule.requires_sibling
+        if isinstance(markers, str):
+            markers = [markers]
         if siblings is not None:
-            return rule.requires_sibling in siblings
-        return (path.parent / rule.requires_sibling).exists()
+            return not siblings.isdisjoint(markers)
+        return any((path.parent / marker).exists() for marker in markers)
 
     def _path_matches(self, pattern: str, path: Path) -> bool:
         if pattern.startswith("**/"):
             return fnmatch(path.name, pattern[3:])
         if pattern.startswith("~/"):
             pattern = str(self._home / pattern[2:])
-        return fnmatch(str(path), pattern)
+        # fnmatch lets `*` match "/" too, which would reach folders further down. With
+        # as many slashes in the path as in the pattern, no star has one left to take.
+        # Path.match would do the same, at twice the time per folder.
+        location = str(path)
+        return location.count("/") == pattern.count("/") and fnmatch(location, pattern)
 
 
 def load_catalog(home: Path | None = None) -> Catalog:
