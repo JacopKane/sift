@@ -9,18 +9,16 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
-import pytest
 from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from sift.api import create_app
 from sift.quarantine import Quarantine
 from tests.machine import Machine
+from tests.steps.conftest import OpenPage, layout, small_enough_to_be_loose
 
 scenarios("endpoints.feature")
 
@@ -28,22 +26,6 @@ THIS_COMPUTER = "http://127.0.0.1"
 NODE_MODULES = "Sites/client-app/node_modules"
 EMPTIED_EARLIER = "Sites/old-project/target"
 SENT = ("Host", "Origin", "Sec-Fetch-Site")
-
-
-@pytest.fixture
-def client(machine: Machine, beside: Path) -> Iterator[TestClient]:
-    # Entered as a context manager so every request in a scenario shares one
-    # event loop, exactly as they would in the running app. A TestClient used
-    # without this gives each request a loop of its own, which would hide the
-    # very thing the responsiveness scenario is looking for.
-    with TestClient(
-        create_app(
-            home=machine.root,
-            quarantine=beside,
-        ),
-        base_url=THIS_COMPUTER,
-    ) as client:
-        yield client
 
 
 @when("the browser surveys the machine", target_fixture="surveyed_plan")
@@ -56,9 +38,20 @@ def browser_surveys_for_endpoints(client: TestClient, machine: Machine) -> dict[
 
 
 @when(parsers.parse('the browser baskets "{relpath}"'), target_fixture="reply")
-def browser_baskets(client: TestClient, machine: Machine, relpath: str) -> Any:
+def browser_baskets(
+    client: TestClient, machine: Machine, surveyed_plan: dict[str, Any], relpath: str
+) -> Any:
+    path = str(machine.path(relpath))
+    rows = [*surveyed_plan["proposals"], *surveyed_plan["irreplaceable"]]
+    (row,) = [row for row in rows if path in row["paths"]]
     return client.post(
-        "/api/basket", json={"root": str(machine.root), "path": str(machine.path(relpath))}
+        "/api/basket",
+        json={
+            "root": str(machine.root),
+            "path": path,
+            "taking": "row",
+            "size_bytes": row["size_bytes"],
+        },
     )
 
 
@@ -303,10 +296,10 @@ def _on_disk(*roots: Path) -> dict[Path, bytes]:
 def basket_and_earlier_emptying(
     client: TestClient, machine: Machine, held: Quarantine
 ) -> dict[Path, bytes]:
-    browser_surveys_for_endpoints(client, machine)
-    browser_baskets(client, machine, EMPTIED_EARLIER)
+    plan = browser_surveys_for_endpoints(client, machine)
+    browser_baskets(client, machine, plan, EMPTIED_EARLIER)
     browser_empties(client, machine)
-    reply = browser_baskets(client, machine, NODE_MODULES)
+    reply = browser_baskets(client, machine, plan, NODE_MODULES)
 
     assert [item["path"] for item in reply.json()["items"]] == [str(machine.path(NODE_MODULES))]
     assert [entry.original for entry in held.held()] == [machine.path(EMPTIED_EARLIER)]
@@ -389,3 +382,78 @@ def no_page_may_frame_it(pages: list[Any]) -> None:
         for page in pages
     }
     assert told == dict.fromkeys(("/", "/docs", "/redoc"), (200, "frame-ancestors 'none'"))
+
+
+# --------------------------------------------- one survey, open in two tabs ----
+
+
+@given("one survey of Downloads is open in two tabs", target_fixture="tabs")
+def one_survey_in_two_tabs(
+    client: TestClient, held: Quarantine, machine: Machine
+) -> tuple[OpenPage, OpenPage]:
+    downloads = machine.path("Downloads")
+    small_enough_to_be_loose(downloads)
+    (downloads / "old-site" / "src").mkdir(parents=True)
+    (downloads / "old-site" / "package.json").write_bytes(b"{}")
+    (downloads / "old-site" / "src" / "index.js").write_bytes(b"the only copy")
+    first, second = (OpenPage(client, held, downloads) for _ in range(2))
+    first.survey(judged=["loose files in Downloads"])
+    second.show(first.plan, first.chart)
+    return first, second
+
+
+@given('I emptied the row "loose files in Downloads" in the first tab', target_fixture="left")
+def emptied_in_the_first_tab(tabs: tuple[OpenPage, OpenPage]) -> dict[str, Any]:
+    tabs[0].put_row_in_basket("loose files in Downloads")
+    assert tabs[0].empty().moved
+    assert tabs[0].root.exists(), "the row for loose files took the whole of Downloads"
+    left = layout(tabs[0].root)
+    assert "old-site" in left
+    return left
+
+
+@when("I press + on that same row in the second tab", target_fixture="replies")
+def press_plus_in_the_second_tab(tabs: tuple[OpenPage, OpenPage]) -> list[Any]:
+    row = tabs[1].row("loose files in Downloads")
+    # The second press is the one a page sends that was opened before sift was
+    # updated. It does not say whether it means the row or the folder.
+    return [tabs[1].press_plus(row), tabs[1].take(row["paths"][0], taking=None)]
+
+
+@then("sift answers that the row is out of date and to survey again")
+def answers_out_of_date(replies: list[Any]) -> None:
+    for reply in replies:
+        assert reply.status_code == 409, reply.text
+        assert "out of date" in reply.json()["detail"]
+        assert "survey" in reply.json()["detail"].lower()
+
+
+@then('the basket is still empty, and "old-site" and everything else in Downloads never moved')
+def basket_empty_and_nothing_moved(
+    tabs: tuple[OpenPage, OpenPage], held: Quarantine, left: dict[str, Any]
+) -> None:
+    lines = held.held()
+    emptied = tabs[1].empty()
+    assert not tabs[1].payload["moved"] and not emptied.refused, "something was in the basket"
+    assert layout(tabs[1].root) == left
+    assert held.held() == lines
+
+
+@when(
+    'I take the whole folder "old-site", as the button on an Ask answer does',
+    target_fixture="reply",
+)
+def take_the_whole_folder(tabs: tuple[OpenPage, OpenPage]) -> Any:
+    return tabs[1].take(tabs[1].root / "old-site", taking="folder")
+
+
+@then('the whole of "old-site" is in the basket')
+def whole_folder_in_the_basket(
+    reply: Any, tabs: tuple[OpenPage, OpenPage], left: dict[str, Any]
+) -> None:
+    assert reply.status_code == 200, reply.text
+    inside = [seen for name, seen in left.items() if name.startswith("old-site/")]
+    size = sum(len(holds) for _, _, holds in inside)
+    assert [(item["path"], item["size_bytes"]) for item in reply.json()["items"]] == [
+        (str(tabs[1].root / "old-site"), size)
+    ]

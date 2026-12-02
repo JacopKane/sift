@@ -3,9 +3,9 @@
 	import Info from '@lucide/svelte/icons/info';
 	import GripVertical from '@lucide/svelte/icons/grip-vertical';
 	import { size, glyphFor, tokenFor, describe, ago, stale } from '$lib/format';
-	import type { PlanItem } from '$lib/types';
+	import type { PlanItem, Taking } from '$lib/types';
 
-	let { item, onBasket }: { item: PlanItem; onBasket?: (path: string) => void } = $props();
+	let { item, onBasket }: { item: PlanItem; onBasket?: (path: string, taking: Taking) => void } = $props();
 
 	let detail = $state(false);
 </script>
@@ -73,7 +73,7 @@
 		{#if onBasket}
 			<button
 				type="button"
-				onclick={() => onBasket?.(item.paths[0])}
+				onclick={() => onBasket?.(item.paths[0], 'row')}
 				class="rounded p-1 transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]"
 				style="color: var(--muted)"
 				aria-label="Add {item.label} to the Trash"

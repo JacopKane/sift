@@ -2,7 +2,7 @@
 
 **See what fills your Mac's disk and what can be made again. Move what you don't need to the Trash, and undo it if you change your mind.** sift runs on your Mac and opens in your browser.
 
-> **Today's sift can still lose files, and parts of this page are ahead of it.** On `main`, the + on a row for loose files takes the whole folder around them. A crash, a full disk or a second sift running at the same time can damage the record that Undo needs. Until this is fixed, try sift on files you have a copy of, and check the Trash before you empty it.
+> **Today's sift can still lose files, and parts of this page are ahead of it.** A crash, a full disk or a second sift running at the same time can damage the record that Undo needs. Until this is fixed, try sift on files you have a copy of, and check the Trash before you empty it.
 >
 > The text and pictures come from a newer build. Today's sift has no Whole folders, for example. Its Undo brings back everything in its record, not only the newest emptying. It also does not check whether something new is in the old place, so look there before you press it.
 

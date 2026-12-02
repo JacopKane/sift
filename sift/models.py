@@ -96,6 +96,12 @@ class Candidate(BaseModel):
     are large enough to decide on their own. Their bytes are not in
     ``size_bytes``, and reclaiming this candidate must leave them alone."""
 
+    covered_files: list[Path] = Field(default_factory=list)
+    """The exact files this is about, when it is about loose files and not a folder.
+
+    A list of what to leave alone cannot do this job, because it does not know the
+    file that arrives after the survey. Empty for every other candidate."""
+
     extensions: dict[str, int] = Field(default_factory=dict)
     """Extension to total bytes, largest first. A directory that is 95% .o files
     needs no further explanation."""
@@ -116,6 +122,10 @@ class Classification(BaseModel):
     """Carried over from the candidate rather than re-read from the tree. A
     remainder candidate is smaller than the directory it names, and looking the
     size up again would silently count the broken-out files twice."""
+
+    covered_files: list[Path] = Field(default_factory=list)
+    """Carried over from the candidate for the same reason, and the only files that
+    may move when this is taken."""
 
     restore: str
     """Never optional. A verdict without a way back is exactly the information the
@@ -141,6 +151,13 @@ class PlanItem(BaseModel):
     """Paths inside this item that it does not cover, because they are their own
     decision. Reclaiming this item must leave them where they are."""
     """Why, when a model decided it. Catalog rules carry their reason in the label."""
+
+    covered_files: list[Path] = Field(default_factory=list)
+    """The only files this item covers, when it is a row for loose files.
+
+    The page is never sent this, because one row can hold thousands. It is left out
+    where the page is written and not with ``exclude=True``, which would also lose it
+    in the checkpoint of :mod:`sift.review`."""
 
 
 class Plan(BaseModel):

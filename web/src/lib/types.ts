@@ -13,6 +13,9 @@ export type PlanItem = {
 	excluding: string[];
 };
 
+/** Exactly what the row says, or all of what is at the path. */
+export type Taking = 'row' | 'folder';
+
 export type Plan = {
 	proposals: PlanItem[];
 	irreplaceable: PlanItem[];

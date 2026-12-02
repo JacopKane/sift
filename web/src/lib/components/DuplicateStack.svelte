@@ -2,9 +2,12 @@
 	import Copy from '@lucide/svelte/icons/copy';
 	import Plus from '@lucide/svelte/icons/plus';
 	import { size } from '$lib/format';
-	import type { DuplicateSet } from '$lib/types';
+	import type { DuplicateSet, Taking } from '$lib/types';
 
-	let { found, onBasket }: { found: DuplicateSet; onBasket: (path: string) => void } = $props();
+	let {
+		found,
+		onBasket
+	}: { found: DuplicateSet; onBasket: (path: string, taking: Taking) => void } = $props();
 
 	let hovering = $state(false);
 	let pinned = $state(false);
@@ -64,7 +67,7 @@
 
 		<button
 			type="button"
-			onclick={() => found.copies.forEach(onBasket)}
+			onclick={() => found.copies.forEach((copy) => onBasket(copy, 'folder'))}
 			class="rounded p-1 transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]"
 			style="color: var(--muted)"
 			aria-label="Add {copies} {copies === 1 ? 'copy' : 'copies'} to the Trash, keeping the original"

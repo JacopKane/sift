@@ -187,6 +187,7 @@ def _describe_files(parent: ScanNode, files: list[ScanNode]) -> Candidate:
         file_count=len(files),
         last_used=_newest(files),
         excluding=sorted(child.path for child in parent.children if child.path not in covered),
+        covered_files=sorted(covered),
         extensions=dict(sorted(extensions.items(), key=lambda kv: kv[1], reverse=True)),
         largest_files=[FileSummary(name=f.name, size_bytes=f.size_bytes) for f in largest],
     )

@@ -22,15 +22,15 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sift.ask import ask
-from sift.basket import Basket, item_for
+from sift.basket import Basket, item_for, item_for_row
 from sift.catalog import load_catalog
 from sift.classify import classify
 from sift.config import settings
 from sift.duplicates import find_duplicates
 from sift.models import Classification, Plan, ScanNode, Verdict
 from sift.places import places
-from sift.plan import build_plan
-from sift.quarantine import Quarantine
+from sift.plan import answers_left, build_plan, nodes_by_path
+from sift.quarantine import Quarantine, seen_at, size_of
 from sift.scanner import boot_volume_exclusions
 from sift.survey import candidates_for_model, survey
 
@@ -61,6 +61,15 @@ class Question(BaseModel):
 class Basketed(BaseModel):
     root: str
     path: str
+
+    taking: str | None = None
+    """"row" for exactly what the plan's row says, "folder" for all of what is there.
+
+    Not a Literal, because a page that was open before sift was updated sends nothing
+    here, and it gets told to survey again like any other page that is out of date."""
+
+    size_bytes: int | None = None
+    """What the page shows next to the row, to tell the row from an older one."""
 
 
 class Dropped(BaseModel):
@@ -125,17 +134,47 @@ class NeverInAFrame:
         await self.app(scope, receive, send_with_header)
 
 
+class Surveys:
+    """The last survey of each folder, and what the model said about it.
+
+    Kept so a question can be answered without walking the disk again, and the plan
+    rebuilt after something moves without asking the model the same question twice.
+    A local single-user tool; nothing here needs a session store.
+    """
+
+    def __init__(self) -> None:
+        self.trees: dict[str, ScanNode] = {}
+        self.answers: dict[str, list[Classification]] = {}
+        self.plans: dict[str, Plan] = {}
+
+    def keep(self, root: str, tree: ScanNode, answers: list[Classification]) -> Plan:
+        """Store one survey with its answers, and say what they add up to."""
+        # Built before the verdicts are written back, and the order is load-bearing.
+        # _apply makes a model verdict indistinguishable from a catalog one, so a tree
+        # coloured first would have every judged item counted twice: once by
+        # _from_catalog walking settled nodes, once by _from_model. After something
+        # moved it is coloured already, and a verdict whose answer is gone would come
+        # back as a row for the whole folder.
+        _clear_answers(tree)
+        plan = build_plan(tree, answers)
+
+        # Now colour the tree, so the map shows what the model decided. Without this
+        # a folder the catalog knows nothing about — a Downloads folder — draws
+        # entirely grey.
+        _apply(tree, answers)
+        self.trees[root] = tree
+        self.answers[root] = answers
+        self.plans[root] = plan
+        return plan
+
+
 def create_app(home: Path | None = None, quarantine: Path | None = None) -> FastAPI:
     app = FastAPI(title="Sift", dependencies=[Depends(only_our_own_page)])
     app.add_middleware(NeverInAFrame)
     held = Quarantine(quarantine) if quarantine else Quarantine.native()
 
-    # The last survey per root, so a question can be answered without walking the
-    # disk again. A local single-user tool; nothing here needs a session store.
-    surveyed: dict[str, ScanNode] = {}
-    # Kept beside the tree so the plan can be rebuilt after something is
-    # reclaimed without asking the model the same question twice.
-    judged: dict[str, list[Classification]] = {}
+    surveys = Surveys()
+    app.state.surveys = surveys
     basket = Basket()
 
     @app.get("/", response_class=HTMLResponse)
@@ -162,11 +201,11 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
 
     @app.get("/api/survey")
     async def survey_endpoint(root: str, judge: bool = False) -> EventSourceResponse:
-        return EventSourceResponse(_stream(Path(root).expanduser(), home, judge, surveyed, judged))
+        return EventSourceResponse(_stream(Path(root).expanduser(), home, judge, surveys))
 
     @app.post("/api/ask")
     def ask_endpoint(question: Question) -> dict[str, Any]:
-        tree = surveyed.get(str(Path(question.root).expanduser()))
+        tree = surveys.trees.get(str(Path(question.root).expanduser()))
         if tree is None:
             raise HTTPException(409, "Survey that folder first, then ask about it.")
 
@@ -196,11 +235,24 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
 
     @app.post("/api/basket")
     def basket_add(request: Basketed) -> dict[str, Any]:
-        tree = _surveyed_or_409(surveyed, request.root)
+        tree = _surveyed_or_409(surveys, request.root)
         # Nothing is refused. The verdict comes back with the item so the browser
         # can say what it is; deciding is the person's, and emptying is a separate
-        # act with a countdown behind it.
-        basket.add(item_for(tree, Path(request.path)))
+        # act with a countdown behind it. What does get an error is a page that shows
+        # something else than the last survey, or it would take what it does not show.
+        path = Path(request.path)
+        try:
+            if request.taking == "row":
+                plan = surveys.plans.get(str(Path(request.root).expanduser()))
+                basket.add(item_for_row(tree, plan, path, request.size_bytes))
+            elif request.taking == "folder":
+                basket.add(item_for(tree, path))
+            else:
+                raise KeyError("the page says neither")
+        except KeyError as gone:
+            raise HTTPException(
+                409, f"{path.name} is out of date on this page. Survey again, then pick it."
+            ) from gone
         return _basket_state(basket)
 
     @app.delete("/api/basket")
@@ -210,7 +262,7 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
 
     @app.post("/api/basket/empty")
     def basket_empty(root: str) -> dict[str, Any]:
-        tree = _surveyed_or_409(surveyed, root)
+        tree = _surveyed_or_409(surveys, root)
         receipt = basket.empty_into(held)
 
         # The bytes moved, so the picture has to move with them. Leaving the plan
@@ -219,9 +271,8 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
         # still counts it. Rebuilt from the tree we already have and the answers
         # the model already gave, so nothing is asked twice.
         _forget(tree, [entry.original for entry in receipt.moved])
-        settled = judged.get(str(Path(root).expanduser()), [])
-        plan = build_plan(tree, settled)
-        _apply(tree, settled)
+        key = str(Path(root).expanduser())
+        plan = surveys.keep(key, tree, answers_left(tree, surveys.answers.get(key, [])))
 
         return {
             "freed_bytes": receipt.freed_bytes,
@@ -230,18 +281,21 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
                 str(e.original) for e in receipt.moved if e.verdict is Verdict.IRREPLACEABLE
             ],
             "refused": receipt.refused,
-            "plan": plan.model_dump(mode="json"),
+            "plan": _for_page(plan),
             "chart": _chart(tree, tree.size_bytes),
         }
 
     @app.post("/api/undo")
     def undo() -> dict[str, Any]:
         receipt = held.undo()
-        return {"restored": [str(entry.original) for entry in receipt.moved]}
+        return {
+            "restored": [str(entry.original) for entry in receipt.moved],
+            "refused": receipt.refused,
+        }
 
     @app.get("/api/duplicates")
     def duplicates(root: str) -> dict[str, Any]:
-        tree = _surveyed_or_409(surveyed, root)
+        tree = _surveyed_or_409(surveys, root)
         report = find_duplicates(tree)
         return {
             "reclaimable_bytes": report.reclaimable_bytes,
@@ -264,11 +318,17 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
         _name_what_we_can(tree)
         plan = build_plan(tree)
         return {
-            "plan": plan.model_dump(mode="json"),
+            "plan": _for_page(plan),
             "chart": _chart(tree, tree.size_bytes),
         }
 
     return app
+
+
+def _for_page(plan: Plan) -> dict[str, Any]:
+    """The plan without the file lists, which can be long and which no page reads."""
+    unread = {"__all__": {"covered_files"}}
+    return plan.model_dump(mode="json", exclude={"proposals": unread, "irreplaceable": unread})
 
 
 def _basket_state(basket: Basket) -> dict[str, Any]:
@@ -285,8 +345,8 @@ def _basket_state(basket: Basket) -> dict[str, Any]:
     }
 
 
-def _surveyed_or_409(surveyed: dict[str, ScanNode], root: str) -> ScanNode:
-    tree = surveyed.get(str(Path(root).expanduser()))
+def _surveyed_or_409(surveys: Surveys, root: str) -> ScanNode:
+    tree = surveys.trees.get(str(Path(root).expanduser()))
     if tree is None:
         raise HTTPException(409, "Survey that folder first.")
     return tree
@@ -361,16 +421,15 @@ def _sizes(tree: ScanNode) -> dict[Path, int]:
 def _stream(
     root: Path,
     home: Path | None,
-    judge: bool = False,
-    surveyed: dict[str, ScanNode] | None = None,
-    judged: dict[str, list[Classification]] | None = None,
+    judge: bool,
+    surveys: Surveys,
 ) -> Iterator[dict[str, str]]:
     # A whole-volume survey needs the exclusions; a project folder needs none, and
     # applying them anyway costs nothing.
     exclude = boot_volume_exclusions() if root == Path("/") else ()
 
     try:
-        yield from _walk_and_judge(root, home, judge, surveyed, judged, exclude)
+        yield from _walk_and_judge(root, home, judge, surveys, exclude)
     except Exception as failure:
         # Said out loud, in the stream, rather than letting the connection drop.
         # A dead stream leaves the browser to guess why, and the guess it had was
@@ -411,8 +470,7 @@ def _walk_and_judge(
     root: Path,
     home: Path | None,
     judge: bool,
-    surveyed: dict[str, ScanNode] | None,
-    judged: dict[str, list[Classification]] | None,
+    surveys: Surveys,
     exclude: tuple[Path, ...] | Sequence[Path],
 ) -> Iterator[dict[str, str]]:
     tree: ScanNode | None = None
@@ -422,8 +480,10 @@ def _walk_and_judge(
             yield {"event": "directory", "data": json.dumps(_report(node))}
 
     assert tree is not None  # survey always reports the root last
-    if surveyed is not None:
-        surveyed[str(root)] = tree
+    # The old plan and answers are about the old tree, and the new ones can take a minute.
+    surveys.plans.pop(str(root), None)
+    surveys.answers[str(root)] = []
+    surveys.trees[str(root)] = tree
 
     judgements: list[Classification] = []
     note = ""
@@ -447,23 +507,12 @@ def _walk_and_judge(
                     "is below; check your key in .env and survey again for the rest."
                 )
 
-    # Built before the verdicts are written back, and the order is load-bearing.
-    # _apply makes a model verdict indistinguishable from a catalog one, so a tree
-    # coloured first would have every judged item counted twice: once by
-    # _from_catalog walking settled nodes, once by _from_model.
-    plan = build_plan(tree, judgements)
-
-    # Now colour the tree, so the map shows what the model decided. Without this
-    # a folder the catalog knows nothing about — a Downloads folder — draws
-    # entirely grey.
-    _apply(tree, judgements)
-    if judged is not None:
-        judged[str(root)] = judgements
+    plan = surveys.keep(str(root), tree, judgements)
     yield {
         "event": "done",
         "data": json.dumps(
             {
-                "plan": plan.model_dump(mode="json"),
+                "plan": _for_page(plan),
                 "chart": _chart(tree, tree.size_bytes),
                 "note": note,
             }
@@ -474,9 +523,9 @@ def _walk_and_judge(
 def _forget(tree: ScanNode, moved: list[Path]) -> None:
     """Take what is no longer on disk out of the tree, sizes and all.
 
-    A path can survive its own reclaim: a proposal that excluded a child leaves
-    the directory behind holding it. So reality decides — gone means dropped,
-    still there means re-measured — and every ancestor is corrected afterwards.
+    Something new can already be where a thing was: a program that is still running
+    writes its cache again. So reality decides — gone means dropped, anything else
+    means re-measured — and every ancestor is corrected afterwards.
     """
     if not moved:
         return
@@ -491,31 +540,37 @@ def _forget(tree: ScanNode, moved: list[Path]) -> None:
         loose[node.path] = node.size_bytes - sum(child.size_bytes for child in node.children)
         stack.extend(node.children)
 
-    touched = set(moved)
+    gone = {path for path in moved if _is_gone(path)}
     stack = [tree]
     while stack:
         node = stack.pop()
-        node.children = [
-            child
-            for child in node.children
-            if not (child.path in touched and not child.path.exists())
-        ]
+        node.children = [child for child in node.children if child.path not in gone]
         stack.extend(node.children)
 
-    for path in touched:
-        if path.exists():
-            _remeasure(tree, path, loose)
+    for path in set(moved) - gone:
+        _remeasure(tree, path, loose)
     _resize(tree, loose)
 
 
+def _is_gone(path: Path) -> bool:
+    try:
+        return seen_at(path) is None
+    except OSError:
+        return False  # Cannot tell, so the page goes on showing it.
+
+
 def _remeasure(tree: ScanNode, path: Path, loose: dict[Path, int]) -> None:
-    """Re-read one directory that survived because something was kept inside it."""
+    """Re-read one place where something new is, after what was there moved."""
+    try:
+        size_bytes = size_of(path)
+    except OSError:
+        return  # Cannot tell. The survey's answer is the best one there is.
     stack = [tree]
     while stack:
         node = stack.pop()
         if node.path == path:
             node.children = []
-            node.size_bytes = sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+            node.size_bytes = size_bytes
             loose[path] = node.size_bytes
             return
         stack.extend(node.children)
@@ -527,6 +582,13 @@ def _resize(node: ScanNode, loose: dict[Path, int]) -> int:
         _resize(child, loose) for child in node.children
     )
     return node.size_bytes
+
+
+def _clear_answers(tree: ScanNode) -> None:
+    """Take back what _apply wrote. Only the catalog gives a node a rule_id."""
+    for node in nodes_by_path(tree).values():
+        if node.rule_id is None:
+            node.verdict = node.label = node.restore = None
 
 
 def _apply(tree: ScanNode, judgements: list[Classification]) -> None:

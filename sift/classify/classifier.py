@@ -86,6 +86,13 @@ def classify(
         ),
     )
 
+    return answers_from(reply.judgements, candidates)
+
+
+def answers_from(
+    judgements: Sequence[_Judgement], candidates: Sequence[Candidate]
+) -> list[Classification]:
+    """Turn the model's reply into answers about *candidates*."""
     # Sizes and labels come back from the candidate, never from the tree. A
     # remainder candidate is smaller than the directory it names, and looking it up
     # again would silently re-count the files broken out of it.
@@ -103,8 +110,9 @@ def classify(
             label=_of(offered, judgement.path, "label", Path(judgement.path).name),
             size_bytes=_of(offered, judgement.path, "size_bytes", 0),
             excluding=_of(offered, judgement.path, "excluding", []),
+            covered_files=_of(offered, judgement.path, "covered_files", []),
         )
-        for judgement in reply.judgements
+        for judgement in judgements
     ]
 
 
