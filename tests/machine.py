@@ -113,7 +113,7 @@ def build(root: Path) -> Machine:
 def unlock(root: Path) -> None:
     """Restore permissions so temp cleanup can't fail."""
     for path in sorted(root.rglob("*"), reverse=True):
-        if path.is_dir() and not path.is_symlink():
+        if not path.is_symlink() and path.is_dir():
             path.chmod(0o755)
 
 

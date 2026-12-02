@@ -73,7 +73,7 @@ Colour is never the only signal — each verdict has its own glyph and its own w
 
 ## Safety
 
-- **Nothing is locked.** There is no protected list and nothing you can be refused. It's your disk.
+- **Nothing is locked.** There is no protected list, and no verdict refuses you. Sift only says no when it can't move a thing whole and write it down, and then the receipt says why. It's your disk.
 - **Nothing is deleted either.** Reclaiming *moves* to the Trash your desktop already has, behind a countdown you can cancel. Emptying it is yours, in the app you already trust for it.
 - **You always know what you picked.** The verdict travels with a file — into the basket, onto the receipt, into the manifest. The basket says how many of its contents can't be replaced before you empty it.
 - **Undo is ours, not the Finder's.** A manifest beside the Trash puts a whole basket back at once. Empty the Trash first and undo says which ones it couldn't reach rather than claiming success.

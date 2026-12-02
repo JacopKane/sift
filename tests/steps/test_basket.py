@@ -2,30 +2,14 @@
 
 from __future__ import annotations
 
-import pytest
 from pytest_bdd import parsers, scenarios, then, when
 
-from sift.basket import Basket, item_for
-from sift.models import ScanNode, Verdict
-from sift.quarantine import Quarantine, Receipt
+from sift.basket import Basket
+from sift.models import Verdict
+from sift.quarantine import Receipt
 from tests.machine import Machine
 
 scenarios("basket.feature")
-
-
-@pytest.fixture
-def basket() -> Basket:
-    return Basket()
-
-
-@when(parsers.parse('I put "{relpath}" in the basket'))
-def i_put_in_the_basket(basket: Basket, machine: Machine, surveyed: ScanNode, relpath: str) -> None:
-    basket.add(item_for(surveyed, machine.path(relpath)))
-
-
-@when("I empty the basket", target_fixture="receipt")
-def i_empty_the_basket(basket: Basket, held: Quarantine) -> Receipt:
-    return basket.empty_into(held)
 
 
 @when("something in the basket disappears before it is emptied")

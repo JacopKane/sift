@@ -30,10 +30,18 @@ Feature: Reclaiming space, reversibly
     When I reclaim "Sites/client-app/node_modules"
     Then it reports freeing the size of "Sites/client-app/node_modules"
 
-  Scenario: What a proposal excludes is left exactly where it is
-    When I reclaim "Sites/client-app" but not "Sites/client-app/src"
-    Then "Sites/client-app/src" is back where it was
-    And "Sites/client-app/src" is not in quarantine
+  Scenario Outline: What a proposal excludes is left exactly where it is
+    Given a file "Sites/client-app/config/local/keep.txt" holding "my local settings"
+    When I reclaim "Sites/client-app" but not "<kept>"
+    Then every file that was in "Sites/client-app" is still there, with the same contents
+    And no copy of it is in the Trash
+    And the record has no line for it
+    And the receipt says in words that sift cannot take a part of a folder yet
+
+    Examples:
+      | kept                                   |
+      | Sites/client-app/src                   |
+      | Sites/client-app/config/local/keep.txt |
 
   Scenario: Something irreplaceable is moved aside like anything else, and recorded as what it is
     When I reclaim ".ssh"
@@ -65,3 +73,22 @@ Feature: Reclaiming space, reversibly
     Then "Sites/client-app/node_modules" is back where it was
     And "Library/Caches" is back where it was
     And quarantine is empty
+
+  Scenario Outline: What cannot move whole stays whole, and the receipt says why
+    Given <what is in the way>
+    When I put "<what I take>" in the basket
+    And I empty the basket
+    Then every file that was in "<what I take>" is still there, with the same contents
+    And no copy of it is in the Trash
+    And the record has no line for it
+    And the receipt says in words that it <reason>
+
+    Examples:
+      | what I take                   | what is in the way                                           | reason                                  |
+      | Downloads                     | macOS lets nobody move or delete the Downloads folder itself | is protected by macOS                   |
+      | Sites/client-app/mockups      | nobody may change the folder Sites/client-app                | sits in a folder that cannot be changed |
+      | USB stick/old photos          | the stick is another disk, and one photo on it is locked     | is on another disk                      |
+      | .Trash                        | the Trash itself is in the survey                            | cannot be moved into itself             |
+      | Sites/client-app/node_modules | a link in it points into a folder that nobody may read       | holds a link that sift cannot follow    |
+      | Library/Caches                | sift cannot write its record                                 | could not be written down               |
+      | .sift                         | it holds sift's own record                                   | could not be written down               |
