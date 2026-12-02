@@ -8,8 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import pwd
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 from collections import deque
 from collections.abc import Iterator
@@ -24,7 +28,7 @@ from pytest_bdd import given, parsers, scenarios, then, when
 from scripts.record_media import sift_on
 from sift.survey import candidates_for_model, survey
 from tests import machine as machine_module
-from tests.machine import Machine
+from tests.machine import DEMO_MARK, Machine
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -202,3 +206,108 @@ def says_what_went_unjudged(demo: Machine, browser_page: BrowserPage) -> None:
     # Sift's own words, and only about its own key. The library may have found another
     # one, and then "there is no key" would be wrong.
     assert why[1].startswith("sift has no key for "), f"the reason given is {why[1]!r}"
+
+
+# ---------------------------------------------------------------- recording ----
+
+
+class Recording(NamedTuple):
+    home: Path
+    pictures: Path
+    outside: Path
+    """A temp folder beside the demo home, which a wrong Trash or record leads to."""
+
+
+class Stopped(NamedTuple):
+    before: dict[Path, int]
+    run: subprocess.CompletedProcess[str]
+
+
+def record(recording: Recording) -> subprocess.CompletedProcess[str]:
+    """Run the recorder on the one shot that really moves something.
+
+    With a harmless shot, a recorder that lost its checks would still look safe.
+    """
+    command: list[str | Path] = ["--home", recording.home, "--out", recording.pictures, "basket"]
+    return subprocess.run(
+        [sys.executable, "-m", "scripts.record_media", *command],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+
+
+def everything_under(folder: Path) -> dict[Path, int]:
+    """Each file and where it is. Folders are left out, as sift makes its own at start."""
+    return {
+        path.relative_to(folder): path.lstat().st_size
+        for path in folder.rglob("*")
+        if not path.is_dir()
+    }
+
+
+def new_recording(parent: Path) -> Recording:
+    parent.mkdir()
+    recording = Recording(parent / "home", parent / "pictures", parent / "outside")
+    machine_module.build_demo(recording.home)
+    recording.pictures.mkdir()
+    recording.outside.mkdir()
+    return recording
+
+
+def lead_outside(link: Path, outside: Path) -> None:
+    link.symlink_to(outside, target_is_directory=True)
+
+
+@given(
+    parsers.parse("a recording on the demo machine, but {what_is_wrong}"),
+    target_fixture="recording",
+)
+def recording_with_something_wrong(scratch: Path, what_is_wrong: str) -> Recording:
+    # First the same shot with nothing wrong, so that stopping is not all it can do.
+    good = new_recording(scratch / "good")
+    finished = record(good)
+    assert finished.returncode == 0, finished.stderr
+    assert [picture.name for picture in good.pictures.iterdir()] == ["basket.png"]
+    assert list((good.home / ".Trash").glob("*-node_modules")), "the shot moved nothing"
+
+    if what_is_wrong == "the page shows the real user's name":
+        return new_recording(scratch / pwd.getpwuid(os.getuid()).pw_name)
+
+    recording = new_recording(scratch / "demo")
+    if what_is_wrong == "the Trash is outside the demo home":
+        lead_outside(recording.home / ".Trash", recording.outside)
+    elif what_is_wrong == "the record is outside the demo home":
+        lead_outside(recording.home / ".sift", recording.outside)
+    elif what_is_wrong == "the home is not a demo home":
+        # A temp folder like the others, so a recorder that lost this check clicks there.
+        (recording.home / DEMO_MARK).unlink()
+    else:
+        raise AssertionError(f"nothing stages {what_is_wrong!r}")
+    return recording
+
+
+@when("I start the recorder", target_fixture="stopped")
+def start_the_recorder(recording: Recording) -> Stopped:
+    before = everything_under(recording.home)
+    return Stopped(before, record(recording))
+
+
+@then(parsers.parse("it stops before the first click, and says {what_i_read}"))
+def stops_before_the_first_click(recording: Recording, stopped: Stopped, what_i_read: str) -> None:
+    said = {
+        "where the Trash is": f"the Trash is at {recording.outside}",
+        "where the record is": f"the record is at {recording.outside / 'manifest.json'}",
+        "which words on the page it found": pwd.getpwuid(os.getuid()).pw_name,
+        "which folder it refused": f"{recording.home} is not a demo home",
+    }[what_i_read]
+    assert stopped.run.returncode != 0, stopped.run.stdout
+    assert "click" not in stopped.run.stdout, stopped.run.stdout
+    assert said in stopped.run.stderr, stopped.run.stderr
+
+
+@then("nothing moved and no picture was saved")
+def nothing_moved(recording: Recording, stopped: Stopped) -> None:
+    assert everything_under(recording.home) == stopped.before
+    assert list(recording.outside.iterdir()) == []
+    assert list(recording.pictures.iterdir()) == []
