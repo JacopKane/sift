@@ -10,7 +10,7 @@ Feature: The page in the browser
     Then "Where should I look?" offers Downloads and Desktop, and not Pictures
     When I pick Downloads, which holds the project "old-site"
     Then the row "node_modules" says "rebuilds itself", its size, its age and "npm install"
-    And the page says how many folders went unjudged, and why
+    And the page says how many things went unjudged, and why
 
   @browser
   Scenario Outline: The recorder stops before the first click when something is not pretend

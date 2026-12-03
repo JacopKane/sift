@@ -539,8 +539,9 @@ def _walk_and_judge(
                 # expired or the wifi dropped loses everything the rules knew —
                 # which is most of a disk — for a reason that has nothing to do
                 # with the disk. The model is the part that is optional here.
+                things = "thing" if len(candidates) == 1 else "things"
                 note = (
-                    f"{len(candidates)} folders went unjudged: the model could not "
+                    f"{len(candidates)} {things} went unjudged: the model could not "
                     f"be reached ({_short(failure)}). Everything the rules recognise "
                     "is below; check your key in .env and survey again for the rest."
                 )

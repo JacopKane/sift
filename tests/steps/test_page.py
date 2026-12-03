@@ -193,14 +193,14 @@ def row_says(
     expect(row).to_contain_text(way_back)
 
 
-@then("the page says how many folders went unjudged, and why")
+@then("the page says how many things went unjudged, and why")
 def says_what_went_unjudged(demo: Machine, browser_page: BrowserPage) -> None:
     surveyed = deque(survey(demo.path("Downloads"), home=demo.root), maxlen=1)[0]
     unjudged = len(candidates_for_model(surveyed))
     assert unjudged > 0
 
     notice = browser_page.get_by_role("alert")
-    expect(notice).to_contain_text(f"{unjudged} folders went unjudged")
+    expect(notice).to_contain_text(f"{unjudged} things went unjudged")
     why = re.search(r"could not be reached \((.+)\)\.", notice.inner_text())
     assert why, notice.inner_text()
     # Sift's own words, and only about its own key. The library may have found another

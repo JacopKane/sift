@@ -240,7 +240,7 @@ def layout(folder: Path) -> dict[str, tuple[int, int, bytes | str]]:
 
 def press_empty(client: httpx2.Client, root: Path, basket: dict[str, Any]) -> Any:
     """Press Empty on a page that shows *basket*. Like the real page, it says what it shows."""
-    said = ("path", "size_bytes", "excluding")
+    said = ("path", "whole", "size_bytes", "excluding")
     shown = [{key: item[key] for key in said} for item in basket["items"]]
     return client.post("/api/basket/empty", params={"root": str(root)}, json={"shown": shown})
 

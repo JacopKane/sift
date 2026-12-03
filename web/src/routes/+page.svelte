@@ -244,8 +244,9 @@
 
 	async function emptyBasket() {
 		// All tabs share one basket, so sift is told what this one shows.
-		const shown = basket.items.map(({ path, size_bytes, excluding }) => ({
+		const shown = basket.items.map(({ path, whole, size_bytes, excluding }) => ({
 			path,
+			whole,
 			size_bytes,
 			excluding
 		}));

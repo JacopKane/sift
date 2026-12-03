@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -1078,13 +1079,16 @@ def a_sift_that_reads(machine: Machine, held: Quarantine) -> Iterator[SiftThatRe
     os.mkfifo(held.older_record_path)
     emptying = Thread(target=held.reclaim, args=[machine.path("Library/Caches")], daemon=True)
     emptying.start()
-    older_record = None
-    while older_record is None:
-        assert emptying.is_alive(), "it did not read the older record"
-        with suppress(OSError):  # Nobody reads it yet.
-            older_record = os.open(held.older_record_path, os.O_WRONLY | os.O_NONBLOCK)
-    yield SiftThatReads(emptying, older_record)
+    yield SiftThatReads(emptying, _read_by(emptying.is_alive, held.older_record_path))
     emptying.join(timeout=10)
+
+
+def _read_by(is_at_work: Callable[[], bool], pipe: Path) -> int:
+    """Where to write into that pipe, once a sift has begun to read it."""
+    while True:
+        assert is_at_work(), "it did not read the older record"
+        with suppress(OSError):  # Nobody reads it yet.
+            return os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
 
 
 @when(
@@ -1117,6 +1121,208 @@ def both_are_in_the_trash(machine: Machine, held: Quarantine) -> None:
     both = {machine.path("Library/Caches"), machine.path("Sites/client-app/node_modules")}
     assert {line.original for line in held.held() if line.held_at.exists()} == both
     assert not any(thing.exists() for thing in both)
+
+
+# ------------------------------------------- the folder of the record is replaced ----
+
+
+@dataclass
+class SiftInItsMiddle:
+    """A sift that empties or undoes loose files, with its record in a folder of its own."""
+
+    quarantine: Quarantine
+    reports: Path
+    before: dict[str, Any]
+    receipts: list[Receipt]
+    work: Thread
+
+    @property
+    def folder(self) -> Path:
+        return self.quarantine.record_path.parent
+
+    @property
+    def renamed(self) -> Path:
+        return self.folder.with_name("sift-before")
+
+
+@given(
+    parsers.parse(
+        "a sift that is {busy_with_what} 800 loose files and one that cannot move, "
+        "and the first ones are {there}"
+    ),
+    target_fixture="first",
+)
+def a_sift_in_its_middle(machine: Machine, busy_with_what: str) -> Iterator[SiftInItsMiddle]:
+    reports = machine.path("Documents/reports")
+    reports.mkdir()
+    for number in range(800):
+        (reports / f"report-{number:04d}.txt").write_bytes(b"the only copy of %d" % number)
+    # With one that stays, the record has to be written again at the end.
+    closed = reports / "closed"
+    closed.mkdir()
+    (closed / "contract.txt").write_bytes(b"the only copy")
+    closed.chmod(0o555)
+    before = layout(reports)
+    quarantine = Quarantine(machine.path(".Trash"), record=machine.path(".sift/record.json"))
+    part = Part(covered_files=[path for path in reports.rglob("*") if path.is_file()])
+    if busy_with_what == "undoing":
+        assert len(quarantine.reclaim(reports, part=part).moved) == 800
+    receipts: list[Receipt] = []
+
+    def work() -> None:
+        undoing = busy_with_what == "undoing"
+        receipts.append(quarantine.undo() if undoing else quarantine.reclaim(reports, part=part))
+
+    first = SiftInItsMiddle(quarantine, reports, before, receipts, Thread(target=work))
+    at_first = len(os.listdir(reports))
+    first.work.start()
+    while len(os.listdir(reports)) == at_first and first.work.is_alive():
+        time.sleep(0.001)
+    yield first
+    first.work.join()
+    closed.chmod(0o755)
+
+
+@when(
+    "the folder of its record gets another name, and a second sift empties node_modules "
+    "with a new one",
+    target_fixture="second",
+)
+def folder_is_replaced(machine: Machine, first: SiftInItsMiddle) -> Quarantine:
+    assert 1 < len(os.listdir(first.reports)) < 801, "it is not in its middle"
+    first.folder.rename(first.renamed)
+    second = Quarantine(first.quarantine.root, record=first.quarantine.record_path)
+    assert second.reclaim(machine.path("Sites/client-app/node_modules")).refused == []
+    first.work.join()
+    return second
+
+
+@then("each record names exactly what that sift has in the Trash")
+def each_names_its_own(machine: Machine, first: SiftInItsMiddle, second: Quarantine) -> None:
+    old = Quarantine(second.root, record=first.renamed / "record.json")
+    in_old = {line.original for line in old.held() if line.held_at.exists()}
+    assert {line.original for line in second.held()} == {
+        machine.path("Sites/client-app/node_modules")
+    }
+    assert in_old == {line.original for line in old.held()}
+    assert in_old == {
+        first.reports / name for name in first.before if not (first.reports / name).exists()
+    }
+
+
+@then("of the loose files, those that had not moved stayed")
+def the_rest_stayed(first: SiftInItsMiddle) -> None:
+    (receipt,) = first.receipts
+    stayed = [path for path in first.reports.rglob("*") if path.is_file()]
+    assert len(stayed) > 1
+    assert sorted(receipt.refused) == sorted(
+        f"{path} could not be written down in sift's record, so it stayed where it is."
+        for path in stayed
+    )
+
+
+@then("of the loose files, every one is back")
+def every_one_is_back(first: SiftInItsMiddle) -> None:
+    assert layout(first.reports) == first.before
+
+
+@when("I undo with the new record, then put the first one back and undo with that")
+def undo_with_both(machine: Machine, first: SiftInItsMiddle, second: Quarantine) -> None:
+    assert len(second.undo().moved) == 1
+    first.folder.rename(machine.path("sift-after"))
+    first.renamed.rename(first.folder)
+    assert Quarantine(second.root, record=second.record_path).undo().refused == []
+
+
+@then("node_modules and all the loose files are back where they were")
+def all_of_it_is_back(machine: Machine, first: SiftInItsMiddle) -> None:
+    assert machine.path("Sites/client-app/node_modules").is_dir()
+    assert layout(first.reports) == first.before
+    assert first.quarantine.held() == []
+
+
+@given(
+    '"Library/Caches" is in the Trash, and another sift is busy with the record',
+    target_fixture="busy",
+)
+def caches_moved_and_busy(machine: Machine, held: Quarantine) -> Iterator[int]:
+    # The record stays outside the Trash, as on a real Mac, so that its folder can go.
+    machine.path(".sift").mkdir()
+    held = Quarantine(held.root, record=machine.path(".sift/record.json"))
+    assert held.reclaim(machine.path("Library/Caches")).moved
+    with busy_with(held) as busy:
+        yield busy
+
+
+@when(
+    parsers.parse(
+        "a sift {does} and has to wait, and a folder with a newer record takes the place "
+        "of the first"
+    ),
+    target_fixture="waited",
+)
+def replaced_while_it_waits(
+    machine: Machine, held: Quarantine, busy: int, does: str
+) -> tuple[Receipt, dict[str, Any], dict[str, Any]]:
+    sifts_own = machine.path(".sift")
+    waiting = Quarantine(held.root, record=sifts_own / "record.json")
+    node_modules = machine.path("Sites/client-app/node_modules")
+    with ThreadPoolExecutor() as pool:
+        work = (
+            pool.submit(waiting.undo)
+            if does == "undoes"
+            else pool.submit(waiting.reclaim, node_modules)
+        )
+        time.sleep(0.2)
+        assert not work.done(), "it did not wait"
+        sifts_own.rename(machine.path("sift-before"))
+        newer = Quarantine(held.root, record=sifts_own / "record.json")
+        assert newer.reclaim(machine.path("Sites/old-project/target")).moved
+        before = layout(machine.root)
+        fcntl.flock(busy, fcntl.LOCK_UN)
+        return work.result(timeout=10), before, layout(machine.root)
+
+
+@given(
+    '"Library/Caches" is in the Trash, and an undo is still reading the record of an older sift',
+    target_fixture="reading",
+)
+def an_undo_that_reads(
+    machine: Machine, held: Quarantine
+) -> Iterator[tuple[Quarantine, Future[Receipt], int]]:
+    held = Quarantine(held.root, record=machine.path(".sift/record.json"))
+    assert held.reclaim(machine.path("Library/Caches")).moved
+    os.mkfifo(held.older_record_path)
+    with ThreadPoolExecutor() as pool:
+        undo = pool.submit(held.undo)
+        older_record = _read_by(lambda: not undo.done(), held.older_record_path)
+        yield held, undo, older_record
+
+
+@when(
+    "a folder with a newer record takes the place of the first, and the undo reads on",
+    target_fixture="waited",
+)
+def replaced_while_it_reads(
+    machine: Machine, reading: tuple[Quarantine, Future[Receipt], int]
+) -> tuple[Receipt, dict[str, Any], dict[str, Any]]:
+    held, undo, older_record = reading
+    held.older_record_path.unlink()  # The undo has it open. Nothing else should wait for it.
+    held.record_path.parent.rename(machine.path("sift-before"))
+    newer = Quarantine(held.root, record=held.record_path)
+    assert newer.reclaim(machine.path("Sites/old-project/target")).moved
+    before = layout(machine.root)
+    os.write(older_record, b"[]")
+    os.close(older_record)
+    return undo.result(timeout=10), before, layout(machine.root)
+
+
+@then("it says that it cannot use the record, nothing moved, and both records are as they were")
+def nothing_changed(waited: tuple[Receipt, dict[str, Any], dict[str, Any]]) -> None:
+    receipt, before, after = waited
+    assert before == after
+    assert receipt.moved == [] and len(receipt.refused) == 1
+    assert "sift's record" in receipt.refused[0] or "its record" in receipt.refused[0]
 
 
 # ------------------------------------------------------ the record of an older sift ----
@@ -2241,6 +2447,35 @@ def the_other_keeps_its_line(twice: list[Reclaimed], held: Quarantine, undone: R
     assert undone.gone == []
     (why,) = undone.refused
     assert why == f"{twice[0].original} {WORDS['that something is in its place']}"
+
+
+@given(
+    'a USB stick that tells capitals apart, with a folder "App" and a locked folder "app"',
+    target_fixture="held",
+)
+def stick_that_tells_capitals_apart(machine: Machine) -> Iterator[Quarantine]:
+    stick = machine.path("USB stick")
+    with _mounted(_disk_image(machine.root / "capitals.dmg", "HFSX"), stick):
+        for name in ("App", "app"):
+            (stick / name).mkdir()
+            (stick / name / "notes.txt").write_text(f"the only copy in {name}")
+        run("chflags", "uchg", stick / "app")
+        yield Quarantine(stick / "Trash", record=machine.path(".sift") / "record.json")
+
+
+@when("I empty both", target_fixture="receipt")
+def empty_both(machine: Machine, held: Quarantine) -> Receipt:
+    stick = machine.path("USB stick")
+    return held.reclaim_all([Wanted(path=stick / name) for name in ("App", "app")])
+
+
+@then('the answer says that 1 thing moved and 1 stayed, and gives a reason for "app"')
+def says_that_app_stayed(machine: Machine, receipt: Receipt) -> None:
+    stick = machine.path("USB stick")
+    assert [line.original for line in receipt.moved] == [stick / "App"]
+    assert (receipt.rows.moved, receipt.rows.stayed) == (1, 1)
+    assert receipt.refused == [f"{stick / 'app'} is locked, so it stayed where it is."]
+    assert (stick / "app/notes.txt").read_text() == "the only copy in app"
 
 
 @dataclass(frozen=True)

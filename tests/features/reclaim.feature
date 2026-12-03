@@ -167,16 +167,16 @@ Feature: Reclaiming space, reversibly
     And the receipt says in words that it <reason>
 
     Examples:
-      | what I take                   | what is in the way                                           | reason                                  |
-      | Downloads                     | macOS lets nobody move or delete the Downloads folder itself | is protected by macOS                   |
-      | Sites/client-app/mockups      | nobody may change the folder Sites/client-app                | sits in a folder that cannot be changed |
-      | USB stick/old photos          | the stick is another disk, and one photo on it is locked     | is on another disk                      |
-      | .Trash                        | the Trash itself is in the survey                            | cannot be moved into itself             |
-      | Library/Caches                | sift cannot write its record                                 | could not be written down               |
-      | Library/Caches                | the disk that holds the record is full                       | could not be written down               |
-      | Library/Caches                | nobody may look into the Trash                               | has no safe place in the Trash          |
-      | .sift                         | it holds sift's own record                                   | holds sift's own record                 |
-      | .sift/manifest.json           | it is sift's own record                                      | holds sift's own record                 |
+      | what I take              | what is in the way                                           | reason                                  |
+      | Downloads                | macOS lets nobody move or delete the Downloads folder itself | is protected by macOS                   |
+      | Sites/client-app/mockups | nobody may change the folder Sites/client-app                | sits in a folder that cannot be changed |
+      | USB stick/old photos     | the stick is another disk, and one photo on it is locked     | is on another disk                      |
+      | .Trash                   | the Trash itself is in the survey                            | cannot be moved into itself             |
+      | Library/Caches           | sift cannot write its record                                 | could not be written down               |
+      | Library/Caches           | the disk that holds the record is full                       | could not be written down               |
+      | Library/Caches           | nobody may look into the Trash                               | has no safe place in the Trash          |
+      | .sift                    | it holds sift's own record                                   | holds sift's own record                 |
+      | .sift/manifest.json      | it is sift's own record                                      | holds sift's own record                 |
 
   Scenario: Stopping sift hard in the middle of an emptying loses nothing
     Given Downloads with 5,000 loose files, and their row in the basket
@@ -221,6 +221,34 @@ Feature: Reclaiming space, reversibly
     When every file beside the record is deleted, and a second sift starts to empty node_modules
     Then the second one waits until the first one is done
     And both things are in the Trash, each with its line
+
+  Scenario Outline: A record whose folder is replaced meanwhile loses no line, and neither does the new one
+    Given a sift that is <busy with> 800 loose files and one that cannot move, and the first ones are <there>
+    When the folder of its record gets another name, and a second sift empties node_modules with a new one
+    Then each record names exactly what that sift has in the Trash
+    And of the loose files, <what became of the others>
+    When I undo with the new record, then put the first one back and undo with that
+    Then node_modules and all the loose files are back where they were
+
+    Examples:
+      | busy with | there        | what became of the others       |
+      | emptying  | in the Trash | those that had not moved stayed |
+      | undoing   | back         | every one is back               |
+
+  Scenario Outline: A sift that waited for a folder that is no longer the one of the record does nothing
+    Given "Library/Caches" is in the Trash, and another sift is busy with the record
+    When a sift <does this> and has to wait, and a folder with a newer record takes the place of the first
+    Then it says that it cannot use the record, nothing moved, and both records are as they were
+
+    Examples:
+      | does this            |
+      | empties node_modules |
+      | undoes               |
+
+  Scenario: An undo whose record gets another folder while it reads does nothing
+    Given "Library/Caches" is in the Trash, and an undo is still reading the record of an older sift
+    When a folder with a newer record takes the place of the first, and the undo reads on
+    Then it says that it cannot use the record, nothing moved, and both records are as they were
 
   Scenario: The record of an older sift still works, also while that sift runs
     Given an older sift moved client-app's "node_modules" to the Trash
@@ -307,19 +335,19 @@ Feature: Reclaiming space, reversibly
     And "Library/Caches" is <caches>
 
     Examples:
-      | what happened                                     | where              | line | what I read                                      | caches             |
-      | nothing                                           | back               | gone | that it is back                                  | back               |
-      | an empty node_modules folder was made             | back               | gone | that it is back                                  | back               |
-      | npm install made a new node_modules               | still in the Trash | kept | that something is in its place                   | back               |
-      | a file called node_modules was made               | still in the Trash | kept | that something is in its place                   | back               |
-      | a link to nowhere called node_modules was made    | still in the Trash | kept | that something is in its place                   | back               |
-      | a file called client-app took its folder's place  | still in the Trash | kept | that it could not be moved back                  | back               |
-      | nobody may look into client-app                   | still in the Trash | kept | that sift cannot tell what is in its place       | back               |
-      | nobody may change client-app                      | still in the Trash | kept | that it could not be moved back                  | back               |
-      | an empty one was made, and the old one was locked | still in the Trash | kept | that it could not be moved back                  | back               |
-      | nobody may look into the Trash                    | still in the Trash | kept | that sift cannot look into the Trash             | still in the Trash |
-      | node_modules was deleted from the Trash in Finder | gone               | gone | once, that it is no longer in the Trash          | back               |
-      | the same, and npm install made a new one          | gone               | gone | once, that it is gone and a new one is in place  | back               |
+      | what happened                                     | where              | line | what I read                                     | caches             |
+      | nothing                                           | back               | gone | that it is back                                 | back               |
+      | an empty node_modules folder was made             | back               | gone | that it is back                                 | back               |
+      | npm install made a new node_modules               | still in the Trash | kept | that something is in its place                  | back               |
+      | a file called node_modules was made               | still in the Trash | kept | that something is in its place                  | back               |
+      | a link to nowhere called node_modules was made    | still in the Trash | kept | that something is in its place                  | back               |
+      | a file called client-app took its folder's place  | still in the Trash | kept | that it could not be moved back                 | back               |
+      | nobody may look into client-app                   | still in the Trash | kept | that sift cannot tell what is in its place      | back               |
+      | nobody may change client-app                      | still in the Trash | kept | that it could not be moved back                 | back               |
+      | an empty one was made, and the old one was locked | still in the Trash | kept | that it could not be moved back                 | back               |
+      | nobody may look into the Trash                    | still in the Trash | kept | that sift cannot look into the Trash            | still in the Trash |
+      | node_modules was deleted from the Trash in Finder | gone               | gone | once, that it is no longer in the Trash         | back               |
+      | the same, and npm install made a new one          | gone               | gone | once, that it is gone and a new one is in place | back               |
 
   Scenario: A thing whose name is too long for the Trash stays, and still goes with its row
     Given a file in Downloads whose name is as long as this disk allows
@@ -355,9 +383,9 @@ Feature: Reclaiming space, reversibly
     And the answer says once that the first is gone
 
     Examples:
-      | the first                                      | the second                                     |
-      | the node_modules of client-app                 | the node_modules of another-app                |
-      | the loose files of shop/app, notes.txt with it | the whole of blog/app, notes.txt with it       |
+      | the first                                      | the second                               |
+      | the node_modules of client-app                 | the node_modules of another-app          |
+      | the loose files of shop/app, notes.txt with it | the whole of blog/app, notes.txt with it |
 
   Scenario: A place in the Trash that an older sift used twice is not mixed up
     Given an older sift moved the node_modules of client-app, and then the Trash was emptied in Finder
@@ -423,11 +451,11 @@ Feature: Reclaiming space, reversibly
     Then the old "client-app" is back with its "node_modules" in it
 
     Examples:
-      | node_modules                  | and then                  |
-      | Sites/client-app/node_modules |                           |
-      | shortcut-to-app/node_modules  |                           |
-      | Sites/client-app/node_modules | , and Finder put it back  |
-      | Sites/Client-App/node_modules |                           |
+      | node_modules                  | and then                 |
+      | Sites/client-app/node_modules |                          |
+      | shortcut-to-app/node_modules  |                          |
+      | Sites/client-app/node_modules | , and Finder put it back |
+      | Sites/Client-App/node_modules |                          |
 
   Scenario: A file does not go where an empty folder is by now
     Given this sift moved "Documents/contract-signed.pdf" to the Trash
@@ -462,3 +490,8 @@ Feature: Reclaiming space, reversibly
     Given a USB stick with an empty file, and a Trash of its own on it
     When I take that file from the stick, and undo
     Then it is back, and quarantine is empty
+
+  Scenario: A folder that stayed is counted, also when one whose name differs only in capitals moved
+    Given a USB stick that tells capitals apart, with a folder "App" and a locked folder "app"
+    When I empty both
+    Then the answer says that 1 thing moved and 1 stayed, and gives a reason for "app"

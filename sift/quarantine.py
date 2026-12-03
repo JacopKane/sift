@@ -26,6 +26,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
+from functools import partial
 from itertools import accumulate, groupby
 from operator import itemgetter
 from pathlib import Path
@@ -323,8 +324,8 @@ class Quarantine:
             return self._receipt([], stayed)
 
         try:
-            with self._nobody_else():
-                moved, stayed_after_all, complaints = self._write_down_and_move(ready)
+            with self._nobody_else() as folder:
+                moved, stayed_after_all, complaints = self._write_down_and_move(ready, folder)
         except _CannotReadRecord:
             why = self._record_not_read
         except _CannotWriteRecord:
@@ -341,10 +342,15 @@ class Quarantine:
         complaints: Sequence[str] = (),
     ) -> Receipt:
         """What an emptying did, line by line and counted by pick."""
-        # Picked by itself and with the folder it is in, a thing moves once. The second
-        # time it is not there, and that does not mean it stayed.
-        taken = {line.original for line in moved}
-        stayed = [left for left in stayed if not taken & {left.thing, *left.thing.parents}]
+        # A thing can be picked twice, by itself and with the folder it is in, or in two
+        # spellings. It moves once. Not being there the second time is not staying.
+        taken = {_as_one_place(line.original) for line in moved}
+        stayed = [
+            left
+            for left in stayed
+            if _is_there(left.thing)
+            or not taken & {(place := _as_one_place(left.thing)), *place.parents}
+        ]
         return Receipt(
             moved=moved,
             freed_bytes=sum(line.size_bytes for line in moved),
@@ -368,10 +374,15 @@ class Quarantine:
         return line.emptying, [line.original, *line.original.parents][depth - 1]
 
     def _write_down_and_move(
-        self, ready: Sequence[_Ready]
+        self, ready: Sequence[_Ready], folder: int
     ) -> tuple[list[Reclaimed], list[_Stayed], list[str]]:
-        """One emptying, with the lock held. Every line is written once, then things move."""
-        lines, places, complaints, first_number = self._read()
+        """One emptying, with the lock on *folder* held. Every line is written once, then
+        things move.
+
+        When the folder is replaced meanwhile, the rest stays. What has moved by then has
+        its line in the old folder, wherever that is now.
+        """
+        lines, places, complaints, first_number = self._read_locked(folder)
         slots = self._slots_for(ready, self._names_of(places), first_number)
         placed = [(item, slot) for item in ready if (slot := slots[item.wanted.path])]
         stayed = [_all_of(path, _no_safe_place) for path, slot in slots.items() if slot is None]
@@ -397,7 +408,7 @@ class Quarantine:
             )
             for item, slot in placed
         ]
-        self._write([*lines, *planned])
+        self._write([*lines, *planned], folder)
         # Asked again, because another sift may have replaced the record since the first
         # time, and the line above just did. Nobody else can while we hold the lock.
         try:
@@ -405,15 +416,19 @@ class Quarantine:
         except OSError as failure:
             raise _CannotReadRecord from failure
 
-        folders = {slot for item, slot in placed if item.wanted.part}
-        not_needed = {folder for folder in folders if _made_new_folder(folder)}
-        not_made = folders - not_needed
+        for_parts = {slot for item, slot in placed if item.wanted.part}
+        not_needed = {slot for slot in for_parts if _made_new_folder(slot)}
+        not_made = for_parts - not_needed
         moved: list[Reclaimed] = []
         for (item, slot), line in zip(placed, planned, strict=True):
             if slot in not_made:
                 stayed.append(_all_of(item.wanted.path, _no_safe_place))
                 continue
-            why_it_stayed = _rename(item, line, places_of_the_record)
+            why_it_stayed = (
+                _rename(item, line, places_of_the_record)
+                if self._is_in(folder)
+                else _not_written_down(item.thing)
+            )
             if why_it_stayed is None:
                 # The inode can be new. An app may have saved the file since we wrote the
                 # line, and an empty file on an exFAT disk gets another one when it moves.
@@ -423,14 +438,14 @@ class Quarantine:
             if item.wanted.part:
                 not_needed.add(line.held_at.parent)
         # Only at the end, so the folders made for this stay ours until then.
-        for folder in not_needed:
-            self._remove_empty_folders(folder)
+        for slot in not_needed:
+            self._remove_empty_folders(slot)
 
         if moved != planned:
             # When this fails, the extra lines name things that are not in the bin.
             # Undo leaves those alone, and everything that moved has its line.
             with suppress(_CannotWriteRecord):
-                self._write([*lines, *moved])
+                self._write([*lines, *moved], folder)
         return moved, stayed, complaints
 
     def undo(self) -> Receipt:
@@ -444,16 +459,16 @@ class Quarantine:
         than skipped: a receipt that lists nothing reads as "all restored".
         """
         try:
-            with self._nobody_else():
-                return self._put_everything_back()
+            with self._nobody_else() as folder:
+                return self._put_everything_back(folder)
         except _CannotReadRecord:
             why = f"sift's record at {self.record_path} could not be read"
         except _CannotWriteRecord:
             why = f"sift cannot lock the folder of its record at {self.record_path}"
         return Receipt(refused=[f"Nothing was put back, because {why}."])
 
-    def _put_everything_back(self) -> Receipt:
-        lines, _, complaints, _ = self._read()
+    def _put_everything_back(self, folder: int) -> Receipt:
+        lines, _, complaints, _ = self._read_locked(folder)
         refused: list[str] = []
         gone: list[str] = []
         picked: dict[_Fate, set[tuple[str | None, Path]]] = {fate: set() for fate in _Fate}
@@ -479,7 +494,7 @@ class Quarantine:
 
         # When this fails, the extra lines name things that are back.
         with suppress(_CannotWriteRecord):
-            self._write(still_held[::-1])
+            self._write(still_held[::-1], folder)
         return Receipt(
             moved=restored,
             refused=refused,
@@ -537,8 +552,10 @@ class Quarantine:
         return seen
 
     @contextmanager
-    def _nobody_else(self) -> Iterator[None]:
+    def _nobody_else(self) -> Iterator[int]:
         """Keep every other emptying and undo waiting, also those of another sift.
+
+        Gives the locked folder, which :meth:`_write` needs.
 
         The folder is opened anew each time, because the lock belongs to the opening and
         not to the process. One that stayed open would let two requests of the same
@@ -556,9 +573,28 @@ class Quarantine:
                 fcntl.flock(folder, fcntl.LOCK_EX)
             except OSError as failure:
                 raise _CannotWriteRecord from failure
-            yield
+            yield folder
         finally:
             os.close(folder)  # Which unlocks it.
+
+    def _is_in(self, folder: int) -> bool:
+        """Whether the record is still in this folder, and not in one that took its place."""
+        try:
+            return os.path.samestat(os.fstat(folder), os.stat(self.record_path.parent))
+        except OSError:
+            return False
+
+    def _read_locked(self, folder: int) -> _Record:
+        """Read the record in the locked folder.
+
+        That folder can have been replaced while we waited for the lock. Then the record
+        we read can be the one of another sift, and writing it into our folder would erase
+        the lines there.
+        """
+        record = self._read()
+        if not self._is_in(folder):
+            raise _CannotWriteRecord
+        return record
 
     def _read(self) -> _Record:
         try:
@@ -577,15 +613,20 @@ class Quarantine:
             return _Record(ours or [], _places_in(ours), [complaint], OLDER_NUMBERS)
         return _Record(_joined(ours, older or []), _places_in(ours) | _places_in(older), [])
 
-    def _write(self, lines: Sequence[Reclaimed]) -> None:
-        """Replace the record in one step, so that a half written one is never read."""
-        new = self.record_path.with_name(f"{RECORD}.new")
+    def _write(self, lines: Sequence[Reclaimed], folder: int) -> None:
+        """Replace the record in one step, so that a half written one is never read.
+
+        It goes into the locked folder, even when that has another name by now. The record
+        at the path can be the one of another sift then.
+        """
+        new = f"{RECORD}.new"
         try:
-            with open(new, "w", encoding="utf-8") as file:
+            in_folder = partial(os.open, mode=0o666, dir_fd=folder)
+            with open(new, "w", encoding="utf-8", opener=in_folder) as file:
                 json.dump([line.model_dump(mode="json") for line in lines], file, indent=2)
                 file.flush()
                 os.fsync(file.fileno())
-            os.replace(new, self.record_path)
+            os.replace(new, self.record_path.name, src_dir_fd=folder, dst_dir_fd=folder)
         except Exception as failure:
             # Any failure counts, because without its line undo cannot find a thing.
             raise _CannotWriteRecord from failure
