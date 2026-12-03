@@ -414,7 +414,7 @@ def link_untouched_logs_still_held(open_page: OpenPage, held: Quarantine, undone
         for name, seen in open_page.before.items()
         if name.startswith("app/logs/")
     }
-    assert len(undone.refused) == 1, undone.refused
+    assert len(undone.refused) == 1 and not undone.gone, undone
     assert str(logs) in undone.refused[0] and "something is in its place" in undone.refused[0]
 
 
@@ -907,7 +907,7 @@ def start_again_and_undo(client: TestClient, first_sift: SiftOfItsOwn) -> None:
     answer = client.post("/api/undo")
     assert answer.status_code == 200
     # Nothing was emptied from the Trash, so the answer may not say so of anything.
-    assert answer.json()["refused"] == []
+    assert answer.json()["refused"] == answer.json()["gone"] == []
     assert len(answer.json()["restored"]) == 5000 - len(never_moved)
     assert set(answer.json()["already_back"]) == never_moved
 
@@ -983,6 +983,7 @@ def _while_emptying(first: SiftOfItsOwn, second: OpenPage, press: str) -> dict[s
 def that_waited(first_sift: SiftOfItsOwn, second_answer: dict[str, Any]) -> None:
     assert second_answer["refused"] == []
     if "restored" in second_answer:
+        assert second_answer["gone"] == []
         assert len(second_answer["restored"]) == 5000, "it did not wait for all of them"
     else:
         assert second_answer["stayed_until_then"] == 0, "it did not wait for the first one"
@@ -1004,7 +1005,8 @@ def both_in_the_record(
     }
     by_emptying = {entry.original == node_modules: entry.emptying for entry in lines}
     assert len({entry.emptying for entry in lines}) == 2, by_emptying
-    assert client.post("/api/undo").json()["refused"] == []
+    undone = client.post("/api/undo").json()
+    assert undone["refused"] == undone["gone"] == []
     assert layout(second_sift.root) == second_sift.before
     all_back_and_no_line(first_sift, held)
 
@@ -1100,7 +1102,7 @@ def left_by_older(older: OlderQuarantine) -> bytes:
 
 @then("each of the three is back where it was, or the answer says why not")
 def each_of_the_three(three: dict[Path, Any], undone: Receipt, held: Quarantine) -> None:
-    assert undone.refused == [], "nothing is in the way, so there is no why not"
+    assert undone.refused == undone.gone == [], "nothing is in the way, so there is no why not"
     assert {path: layout(path) for path in three} == three
     # And they do not come up again from the older record, which still names two.
     assert held.held() == []
@@ -1168,7 +1170,7 @@ def older_moved_both(machine: Machine, older: OlderQuarantine) -> dict[str, Any]
 def client_app_is_back(
     machine: Machine, client_app_before: dict[str, Any], undone: Receipt
 ) -> None:
-    assert undone.refused == []
+    assert undone.refused == undone.gone == []
     assert layout(machine.path("Sites/client-app")) == client_app_before
 
 
@@ -1181,8 +1183,9 @@ def older_record_is_broken(older: OlderQuarantine) -> None:
 def receipt_says_older_is_broken(
     receipt: Receipt, older: OlderQuarantine, left_by_older: bytes
 ) -> None:
-    (why,) = receipt.refused
+    (why,) = receipt.about_the_record
     assert str(older.manifest_path) in why and "nothing was taken over" in why
+    assert receipt.refused == [], "nothing stayed"
 
 
 @then("the answer to that says it too")
@@ -1247,7 +1250,7 @@ def bin_is_the_platforms_own(chosen_bin: Path) -> None:
 
 @then("it says what it could not bring back")
 def says_what_it_could_not(undone: Receipt) -> None:
-    assert undone.refused, (
+    assert undone.gone, (
         "the bytes were emptied from under us and undo said nothing — silence here "
         "reads as 'restored' when nothing was"
     )
@@ -1341,7 +1344,7 @@ def _empty_the_trash(held: Quarantine) -> None:
 
 
 def _reasons_for(answer: Receipt, place: Path) -> list[str]:
-    return [why for why in answer.refused if why.startswith(f"{place} ")]
+    return [why for why in (*answer.refused, *answer.gone) if why.startswith(f"{place} ")]
 
 
 @given(
@@ -1410,7 +1413,7 @@ def second_back_first_nowhere(second: Second, first: list[Reclaimed]) -> None:
 def says_once_that_it_is_gone(held: Quarantine, first: list[Reclaimed], undone: Receipt) -> None:
     for line in first:
         (why,) = _reasons_for(undone, line.original)
-        assert "is not in the Trash" in why
+        assert "is not in the Trash" in why and why in undone.gone
     assert held.held() == []
     assert held.undo() == Receipt(), "it said it again"
 
@@ -1517,7 +1520,8 @@ def take_it_with_its_row(
     assert page.empty().refused == []
     held_at = _lines(held)[long_name]
     assert held_at.read_text() == "the only copy"
-    assert page.undo().refused == []
+    undone = page.undo()
+    assert undone.refused == undone.gone == []
     return held_at, page
 
 
@@ -1673,10 +1677,11 @@ def the_answer_says(
 ) -> None:
     if what_i_read == "that it is back":
         assert since_then.place in [line.original for line in undone.moved]
-        assert undone.refused == []
+        assert undone.refused == undone.gone == []
         return
     (why,) = _reasons_for(undone, since_then.place)
     assert why.startswith(f"{since_then.place} {WORDS[what_i_read]}")
+    assert (why in undone.gone) == what_i_read.startswith("once, ")
     assert since_then.place not in [line.original for line in undone.moved]
     if what_i_read.startswith("once"):
         assert held.undo() == Receipt(), "it said it again"
@@ -1745,7 +1750,7 @@ def folder_above_is_back(machine: Machine, held: Quarantine, above: str) -> Rece
 
 @then("the thing is back where it was")
 def thing_is_back(moved_away: SinceThen, held: Quarantine, undone: Receipt) -> None:
-    assert undone.refused == []
+    assert undone.refused == undone.gone == []
     assert layout(moved_away.place) == moved_away.old
     assert held.held() == []
 
@@ -1812,8 +1817,8 @@ def empty_that_row(machine: Machine, held: Quarantine, row_of_400: Path) -> dict
         ]
     )
     assert len(receipt.moved) == 400
-    stayed = [f"{row_of_400} is locked", f"{project / 'node_modules'} is not there"]
-    assert [any(why.startswith(it) for it in stayed) for why in receipt.refused] == [True, True]
+    # And not node_modules, which went with client-app.
+    assert receipt.refused == [f"{row_of_400} is locked, so it stayed where it is."]
     assert held.record_path.stat().st_size < ROOM < 2 * held.record_path.stat().st_size
     return before
 
@@ -1830,7 +1835,7 @@ def everything_in_its_place(
 ) -> None:
     project = machine.path("Sites/client-app")
     assert {**layout(row_of_400.parent), **layout(project)} == before
-    assert undone.refused == []
+    assert undone.refused == undone.gone == []
     assert len(undone.moved) == 400
     assert set(undone.already_back) == {row_of_400, project / "node_modules"}
 
@@ -1869,6 +1874,7 @@ def room_again(machine: Machine, held: Quarantine, record_disk: Path) -> SinceTh
     "because something is in its place"
 )
 def says_only_that_it_stayed(since_then: SinceThen, undone: Receipt) -> None:
+    assert undone.gone == []
     (why,) = undone.refused
     assert why.startswith(f"{since_then.place} {WORDS['that something is in its place']}")
     assert undone.moved == [] and undone.already_back == []
@@ -1983,7 +1989,7 @@ def says_that_it_waits(second: Second, inner: Reclaimed, undone: Receipt) -> Non
 
 @then('the old "client-app" is back with its "node_modules" in it')
 def old_one_is_back(second: Second, held: Quarantine, undone: Receipt) -> None:
-    assert undone.refused == []
+    assert undone.refused == undone.gone == []
     assert layout(second.path) == second.before
     assert held.held() == []
 
@@ -2013,7 +2019,7 @@ def take_from_the_stick(machine: Machine, held: Quarantine) -> Receipt:
 
 @then("it is back, and quarantine is empty")
 def empty_file_is_back(machine: Machine, held: Quarantine, undone: Receipt) -> None:
-    assert undone.refused == []
+    assert undone.refused == undone.gone == []
     assert machine.path("USB stick/empty.txt").exists()
     quarantine_is_empty(held)
 
@@ -2048,6 +2054,7 @@ def one_is_back(twice: list[Reclaimed], undone: Receipt) -> None:
 def the_other_keeps_its_line(twice: list[Reclaimed], held: Quarantine, undone: Receipt) -> None:
     assert twice[0].held_at.exists()
     assert _lines(held) == {twice[0].original: twice[0].held_at}
+    assert undone.gone == []
     (why,) = undone.refused
     assert why == f"{twice[0].original} {WORDS['that something is in its place']}"
 
@@ -2092,6 +2099,7 @@ def stick_is_out(stick: Stick, held: Quarantine) -> Receipt:
 @then("the photo still has its line, and the answer says that sift cannot look into the Trash")
 def photo_keeps_its_line(stick: Stick, held: Quarantine, undone: Receipt) -> None:
     photo = stick.place / "beach.jpg"
+    assert undone.gone == []
     (why,) = undone.refused
     assert why.startswith(f"{photo} {WORDS['that sift cannot look into the Trash']}")
     assert set(_lines(held)) == {photo}
@@ -2105,6 +2113,6 @@ def stick_is_in_again(stick: Stick, held: Quarantine) -> Receipt:
 
 @then("the photo is back on the stick")
 def photo_is_back(stick: Stick, held: Quarantine, undone: Receipt) -> None:
-    assert undone.refused == []
+    assert undone.refused == undone.gone == []
     assert (stick.place / "beach.jpg").read_text() == "the only copy"
     assert held.held() == []

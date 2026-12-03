@@ -20,14 +20,14 @@ import os
 import platform
 import stat
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
 from itertools import accumulate, groupby
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -133,10 +133,34 @@ class Wanted(BaseModel):
     lie below one."""
 
 
+class Rows(BaseModel):
+    """How many of the things that were picked went which way, each counted once.
+
+    One pick can be hundreds of lines in the record, and nobody picked those one by one.
+    """
+
+    moved: int = 0
+    in_part: int = 0
+    stayed: int = 0
+    gone: int = 0
+    already_back: int = 0
+
+
 class Receipt(BaseModel):
     moved: list[Reclaimed] = Field(default_factory=list)
     freed_bytes: int = 0
+
     refused: list[str] = Field(default_factory=list)
+    """Why each thing stayed. After an undo, why it could not go back."""
+
+    gone: list[str] = Field(default_factory=list)
+    """What undo did not find in the bin any more. Not refused, because nothing is left
+    to put back, and its line has left the record."""
+
+    about_the_record: list[str] = Field(default_factory=list)
+    """What is wrong with an older record. It stopped nothing."""
+
+    rows: Rows = Field(default_factory=Rows)
 
     already_back: list[Path] = Field(default_factory=list)
     """What undo found in its old place. Either it never left, or it went back earlier, and
@@ -153,6 +177,14 @@ class _Ready:
     is_kind: Callable[[int], bool] | None
     """What it must still be. None for a folder taken whole, which is in the list of
     surveyed folders, and for a thing that no survey saw."""
+
+
+class _Stayed(NamedTuple):
+    """One thing that did not move in an emptying."""
+
+    picked: Path
+    thing: Path
+    why: str
 
 
 class _Record(NamedTuple):
@@ -264,42 +296,77 @@ class Quarantine:
         try:
             places_of_the_record = self._places_of_the_record()
         except OSError:
-            return Receipt(refused=[self._record_not_read(wanted.path) for wanted in chosen])
+            return self._receipt([], [_all_of(w.path, self._record_not_read) for w in chosen])
 
         # A folder before what is in it. The other way round both would move, and the
         # folder, measured while it still held the other, would count it again.
         outermost_first = sorted(chosen, key=lambda wanted: len(wanted.path.parts))
         # Measured before the lock, because a big folder can take minutes.
         looked_at = [
-            found
+            found if isinstance(found, _Ready) else _Stayed(wanted.path, wanted.path, found)
             for wanted in outermost_first
             for found in _look_over(wanted, places_of_the_record)
         ]
         ready = [found for found in looked_at if isinstance(found, _Ready)]
-        refused = [found for found in looked_at if isinstance(found, str)]
+        stayed = [found for found in looked_at if isinstance(found, _Stayed)]
         if not ready:
-            return Receipt(refused=refused)
+            return self._receipt([], stayed)
 
         try:
             with self._nobody_else():
-                outcome = self._write_down_and_move(ready)
+                moved, stayed_after_all, complaints = self._write_down_and_move(ready)
         except _CannotReadRecord:
             why = self._record_not_read
         except _CannotWriteRecord:
             why = _not_written_down
         else:
-            return outcome.model_copy(update={"refused": [*refused, *outcome.refused]})
+            return self._receipt(moved, [*stayed, *stayed_after_all], complaints)
         still_wanted = dict.fromkeys(item.wanted.path for item in ready)
-        return Receipt(refused=[*refused, *map(why, still_wanted)])
+        return self._receipt([], [*stayed, *(_all_of(path, why) for path in still_wanted)])
 
-    def _write_down_and_move(self, ready: Sequence[_Ready]) -> Receipt:
+    def _receipt(
+        self,
+        moved: list[Reclaimed],
+        stayed: Sequence[_Stayed],
+        complaints: Sequence[str] = (),
+    ) -> Receipt:
+        """What an emptying did, line by line and counted by pick."""
+        # Picked by itself and with the folder it is in, a thing moves once. The second
+        # time it is not there, and that does not mean it stayed.
+        taken = {line.original for line in moved}
+        stayed = [left for left in stayed if not taken & {left.thing, *left.thing.parents}]
+        return Receipt(
+            moved=moved,
+            freed_bytes=sum(line.size_bytes for line in moved),
+            # A whole row can stay for one reason, and then it is said once.
+            refused=list(dict.fromkeys(left.why for left in stayed)),
+            about_the_record=list(complaints),
+            rows=_count(
+                moved={self._picked(line)[1] for line in moved},
+                stayed={left.picked for left in stayed},
+            ),
+        )
+
+    def _picked(self, line: Reclaimed) -> tuple[str | None, Path]:
+        """The emptying and the pick that a line belongs to.
+
+        A part keeps its relative place below its name in the bin, so its depth there
+        says how far up the picked folder is.
+        """
+        inside = self.root in line.held_at.parents
+        depth = len(line.held_at.relative_to(self.root).parts) if inside else 1
+        return line.emptying, [line.original, *line.original.parents][depth - 1]
+
+    def _write_down_and_move(
+        self, ready: Sequence[_Ready]
+    ) -> tuple[list[Reclaimed], list[_Stayed], list[str]]:
         """One emptying, with the lock held. Every line is written once, then things move."""
         lines, places, complaints = self._read()
         slots = self._slots_for(ready, self._names_of(places))
         placed = [(item, slot) for item in ready if (slot := slots[item.wanted.path])]
-        refused = [_no_safe_place(path) for path, slot in slots.items() if slot is None]
+        stayed = [_all_of(path, _no_safe_place) for path, slot in slots.items() if slot is None]
         if not placed:
-            return Receipt(refused=[*complaints, *refused])
+            return [], stayed, complaints
 
         now, emptying = datetime.now(UTC).isoformat(), uuid4().hex
         led_to = {
@@ -333,7 +400,7 @@ class Quarantine:
         moved: list[Reclaimed] = []
         for (item, slot), line in zip(placed, planned, strict=True):
             if slot in not_made:
-                refused.append(_no_safe_place(item.wanted.path))
+                stayed.append(_all_of(item.wanted.path, _no_safe_place))
                 continue
             why_it_stayed = _rename(item, line, places_of_the_record)
             if why_it_stayed is None:
@@ -341,7 +408,7 @@ class Quarantine:
                 # line, and an empty file on an exFAT disk gets another one when it moves.
                 moved.append(_with_inode_in_the_bin(line))
                 continue
-            refused.append(why_it_stayed)
+            stayed.append(_Stayed(item.wanted.path, item.thing, why_it_stayed))
             if item.wanted.part:
                 not_needed.add(line.held_at.parent)
         # Only at the end, so the folders made for this stay ours until then.
@@ -353,12 +420,7 @@ class Quarantine:
             # Undo leaves those alone, and everything that moved has its line.
             with suppress(_CannotWriteRecord):
                 self._write([*lines, *moved])
-        return Receipt(
-            moved=moved,
-            freed_bytes=sum(line.size_bytes for line in moved),
-            # A whole row can stay for one reason, and then it is said once.
-            refused=[*complaints, *dict.fromkeys(refused)],
-        )
+        return moved, stayed, complaints
 
     def undo(self) -> Receipt:
         """Put everything back where it came from, newest first.
@@ -380,7 +442,10 @@ class Quarantine:
         return Receipt(refused=[f"Nothing was put back, because {why}."])
 
     def _put_everything_back(self) -> Receipt:
-        lines, _, refused = self._read()
+        lines, _, complaints = self._read()
+        refused: list[str] = []
+        gone: list[str] = []
+        picked: dict[_Fate, set[tuple[str | None, Path]]] = {fate: set() for fate in _Fate}
         restored: list[Reclaimed] = []
         already_back: list[Path] = []
         still_held: list[Reclaimed] = []
@@ -389,8 +454,9 @@ class Quarantine:
             outcome = self._put_back(entry, newer)
             newer.places.add(entry.held_at)
             newer.things.add((entry.original, entry.inode))
+            picked[outcome.fate].add(self._picked(entry))
             if outcome.why:
-                refused.append(outcome.why)
+                (gone if outcome.fate is _Fate.GONE else refused).append(outcome.why)
             if outcome.fate is _Fate.KEPT:
                 still_held.append(entry)
                 newer.not_back[_real_place(entry)] = entry.original
@@ -403,7 +469,19 @@ class Quarantine:
         # When this fails, the extra lines name things that are back.
         with suppress(_CannotWriteRecord):
             self._write(still_held[::-1])
-        return Receipt(moved=restored, freed_bytes=0, refused=refused, already_back=already_back)
+        return Receipt(
+            moved=restored,
+            refused=refused,
+            gone=gone,
+            about_the_record=complaints,
+            already_back=already_back,
+            rows=_count(
+                moved=picked[_Fate.RESTORED],
+                stayed=picked[_Fate.KEPT],
+                gone=picked[_Fate.GONE],
+                already_back=picked[_Fate.ALREADY_BACK],
+            ),
+        )
 
     def _put_back(self, entry: Reclaimed, newer: _Newer) -> _Outcome:
         """Put one thing back if it is in the bin, and say what becomes of its line."""
@@ -565,6 +643,26 @@ class Quarantine:
             except OSError:
                 return
             folder = folder.parent
+
+
+def _count(
+    moved: Set[Any],
+    stayed: Set[Any],
+    gone: Set[Any] = frozenset(),
+    already_back: Set[Any] = frozenset(),
+) -> Rows:
+    """Count each pick once, also when its things went different ways."""
+    return Rows(
+        moved=len(moved - stayed - gone),
+        in_part=len(moved & (stayed | gone)),
+        stayed=len(stayed - moved),
+        gone=len(gone - moved - stayed),
+        already_back=len(already_back - moved - stayed - gone),
+    )
+
+
+def _all_of(picked: Path, why: Callable[[Path], str]) -> _Stayed:
+    return _Stayed(picked, picked, why(picked))
 
 
 def _lines_in(record: Path) -> list[Reclaimed] | None:

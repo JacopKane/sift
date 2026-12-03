@@ -42,6 +42,21 @@ export type BasketState = {
 	total_bytes: number;
 };
 
+/** What an emptying or an undo did. `rows` counts what was picked, not every file in it. */
+export type Outcome = {
+	rows: {
+		moved: number;
+		in_part: number;
+		stayed: number;
+		gone: number;
+		already_back: number;
+	};
+	refused: string[];
+	/** Only an undo can find that something has left the Trash. */
+	gone?: string[];
+	about_the_record: string[];
+};
+
 export type DuplicateSet = {
 	keep: string;
 	copies: string[];

@@ -30,7 +30,7 @@ from sift.duplicates import find_duplicates
 from sift.models import Candidate, Classification, Plan, ScanNode, Verdict
 from sift.places import places
 from sift.plan import answers_left, build_plan, nodes_by_path
-from sift.quarantine import Quarantine, seen_at, size_of
+from sift.quarantine import Quarantine, Receipt, seen_at, size_of
 from sift.scanner import boot_volume_exclusions
 from sift.survey import candidates_for_model, survey
 
@@ -260,6 +260,11 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
             ) from gone
         return _basket_state(basket)
 
+    @app.get("/api/basket")
+    def basket_now() -> dict[str, Any]:
+        """What the basket holds, for a page that was just loaded."""
+        return _basket_state(basket)
+
     @app.delete("/api/basket")
     def basket_clear() -> dict[str, Any]:
         basket.clear()
@@ -285,7 +290,9 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
             "irreplaceable": [
                 str(e.original) for e in receipt.moved if e.verdict is Verdict.IRREPLACEABLE
             ],
-            "refused": receipt.refused,
+            **_outcome(receipt),
+            # Another tab can have put something in meanwhile.
+            "basket": _basket_state(basket),
             "plan": _for_page(plan),
             "chart": _chart(tree, tree.size_bytes),
         }
@@ -296,7 +303,8 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
         return {
             "restored": [str(entry.original) for entry in receipt.moved],
             "already_back": [str(path) for path in receipt.already_back],
-            "refused": receipt.refused,
+            "gone": receipt.gone,
+            **_outcome(receipt),
         }
 
     @app.get("/api/duplicates")
@@ -335,6 +343,15 @@ def _for_page(plan: Plan) -> dict[str, Any]:
     """The plan without the file lists, which can be long and which no page reads."""
     unread = {"__all__": {"covered_files"}}
     return plan.model_dump(mode="json", exclude={"proposals": unread, "irreplaceable": unread})
+
+
+def _outcome(receipt: Receipt) -> dict[str, Any]:
+    """The part of the answer that an emptying and an undo share."""
+    return {
+        "refused": receipt.refused,
+        "about_the_record": receipt.about_the_record,
+        "rows": receipt.rows.model_dump(),
+    }
 
 
 def _basket_state(basket: Basket) -> dict[str, Any]:
