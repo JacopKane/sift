@@ -46,7 +46,13 @@ def browser_surveys(machine: Machine) -> list[dict[str, Any]]:
 
 
 @when("the browser surveys the machine and asks the model", target_fixture="events")
-def browser_surveys_and_judges(machine: Machine) -> list[dict[str, Any]]:
+def browser_surveys_and_judges(
+    request: pytest.FixtureRequest, machine: Machine
+) -> list[dict[str, Any]]:
+    # Only the slow scenarios need a key. The one about a model that will not answer
+    # shares this step and has to run without one.
+    if request.node.get_closest_marker("slow") and not config.settings().api_key:
+        pytest.skip(f"no API key configured for provider {config.settings().provider}")
     client = TestClient(create_app(home=machine.root))
     response = client.get("/api/survey", params={"root": str(machine.root), "judge": True})
     assert response.status_code == 200
