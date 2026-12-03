@@ -14,6 +14,10 @@ uvx --refresh --from git+https://github.com/JacopKane/sift sift
 
 The real survey takes longer. This film speeds up the reading of the folders and shortens the wait for the model.
 
+https://github.com/user-attachments/assets/3e3655f6-ee9a-4787-99d5-7c3ef9de2e07
+
+The video has captions and goes from the first screen to Undo, without Ask. It speeds up the reading of the folders too, and shortens the waits for the model and the duplicate search.
+
 ## Start it
 
 You need a Mac, git and [uv](https://docs.astral.sh/uv/getting-started/installation/). The command above starts sift. `--refresh` makes uv look for the newest version. Press Ctrl-C in the terminal to stop sift.
