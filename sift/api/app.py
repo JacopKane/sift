@@ -11,10 +11,10 @@ import json
 import re
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
@@ -22,7 +22,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sift.ask import ask
-from sift.basket import Basket, item_for, item_for_row
+from sift.basket import Basket, NotShown, Shown, item_for, item_for_row
 from sift.catalog import load_catalog
 from sift.classify import classify
 from sift.config import settings
@@ -270,10 +270,24 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
         basket.clear()
         return _basket_state(basket)
 
-    @app.post("/api/basket/empty")
-    def basket_empty(root: str) -> dict[str, Any]:
+    @app.post("/api/basket/empty", response_model=None)
+    def basket_empty(
+        root: str, shown: Annotated[list[Shown] | None, Body(embed=True)] = None
+    ) -> dict[str, Any] | JSONResponse:
+        """Empty the basket when it holds nothing but what the page has *shown*."""
         tree = _surveyed_or_409(surveys, root)
-        receipt = basket.empty_into(held)
+        try:
+            receipt = basket.empty_into(held, shown or [])
+        except NotShown:
+            # A page that was open before sift was updated sends no list, and would not show
+            # the basket in this answer either. Pressing again cannot help there.
+            detail = (
+                "The Trash panel changed in another tab, so nothing moved. "
+                "Look at what is in it now, then press Empty again."
+                if shown is not None
+                else "This page is out of date, so nothing moved. Load the page again."
+            )
+            return JSONResponse({"detail": detail, "basket": _basket_state(basket)}, 409)
 
         # The bytes moved, so the picture has to move with them. Leaving the plan
         # as it was is how a delete that worked perfectly reads as one that did
@@ -358,8 +372,8 @@ def _basket_state(basket: Basket) -> dict[str, Any]:
     return {
         "items": [
             {
-                "path": str(item.path),
-                "size_bytes": item.size_bytes,
+                # The page sends this part back when it empties the basket.
+                **item.shown.model_dump(mode="json"),
                 "verdict": item.verdict.value if item.verdict else None,
             }
             for item in basket.items

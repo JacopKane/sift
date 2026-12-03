@@ -35,6 +35,7 @@ export type BasketItem = {
 	path: string;
 	size_bytes: number;
 	verdict: Verdict;
+	excluding: string[];
 };
 
 export type BasketState = {

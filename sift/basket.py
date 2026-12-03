@@ -11,16 +11,36 @@ what is about to happen is legible right up to the moment it does.
 from __future__ import annotations
 
 import stat
+from collections.abc import Iterable
 from pathlib import Path
 from threading import Lock
+
+from pydantic import BaseModel
 
 from sift.models import Plan, PlanItem, ScanNode, Verdict
 from sift.plan import nodes_by_path, opened_and_pieces
 from sift.quarantine import Part, Quarantine, Receipt, Wanted
 
 
+class Shown(BaseModel):
+    """One thing in the basket, as far as a page shows it."""
+
+    path: Path
+    size_bytes: int
+    excluding: list[Path]
+
+
+class NotShown(Exception):
+    """The basket holds something that the page does not show, or shows as it used to be."""
+
+
 class Item(Wanted):
     size_bytes: int
+
+    @property
+    def shown(self) -> Shown:
+        excluding = self.part.excluding if self.part else []
+        return Shown(path=self.path, size_bytes=self.size_bytes, excluding=excluding)
 
 
 class Basket:
@@ -47,17 +67,24 @@ class Basket:
     def clear(self) -> None:
         self._items.clear()
 
-    def empty_into(self, quarantine: Quarantine) -> Receipt:
+    def empty_into(self, quarantine: Quarantine, shown: Iterable[Shown]) -> Receipt:
         """Move everything in the basket aside, and forget it.
+
+        Raises NotShown and moves nothing when the basket holds something that is not in
+        *shown*. What is shown but no longer held is fine. Another tab has emptied it.
 
         One item failing must not strand the rest. A basket of sixty screenshots
         that stops at the eleventh because one had already been moved leaves the
         person with a half-done job and no idea which half — so whatever refused is
         reported, and the others go.
         """
+        by_path = {thing.path: thing for thing in shown}
         # From reading the basket to forgetting it, or two tabs would both take it.
         with self._emptying:
             items = self.items
+            # Compared in here, because another tab can add something while this one waits.
+            if any(by_path.get(item.path) != item.shown for item in items):
+                raise NotShown
             receipt = quarantine.reclaim_all(items)
             # Only these. What another tab picked meanwhile was not part of it.
             for item in items:

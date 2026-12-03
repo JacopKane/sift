@@ -238,12 +238,20 @@ def layout(folder: Path) -> dict[str, tuple[int, int, bytes | str]]:
     return found
 
 
+def press_empty(client: httpx2.Client, root: Path, basket: dict[str, Any]) -> Any:
+    """Press Empty on a page that shows *basket*. Like the real page, it says what it shows."""
+    said = ("path", "size_bytes", "excluding")
+    shown = [{key: item[key] for key in said} for item in basket["items"]]
+    return client.post("/api/basket/empty", params={"root": str(root)}, json={"shown": shown})
+
+
 class OpenPage:
     """The page with one survey on it, and the presses a person can make there."""
 
     def __init__(self, client: httpx2.Client, held: Quarantine, root: Path) -> None:
         self.client, self.held, self.root = client, held, root
         self.payload: dict[str, Any] = {}
+        self.basket: dict[str, Any] = {"items": []}
         self.before: dict[str, tuple[int, int, bytes | str]] = {}
 
     def survey(self, judged: Sequence[str]) -> None:
@@ -285,19 +293,32 @@ class OpenPage:
             "taking": taking,
             **shown,
         }
-        return self.client.post(
+        answer = self.client.post(
             "/api/basket", json={key: said for key, said in says.items() if said is not None}
         )
+        if answer.status_code == 200:
+            self.basket = answer.json()
+        return answer
+
+    def load_basket(self) -> Any:
+        answer = self.client.get("/api/basket")
+        assert answer.status_code == 200, answer.text
+        self.basket = answer.json()
+        return answer
 
     def put_row_in_basket(self, label: str) -> dict[str, Any]:
         response = self.press_plus(self.row(label))
         assert response.status_code == 200, response.text
         return dict(response.json())
 
+    def press_empty(self) -> Any:
+        return press_empty(self.client, self.root, self.basket)
+
     def empty(self) -> Receipt:
-        response = self.client.post("/api/basket/empty", params={"root": str(self.root)})
+        response = self.press_empty()
         assert response.status_code == 200, response.text
         self.payload = response.json()
+        self.basket = self.payload["basket"]
         self.show(self.payload["plan"], self.payload["chart"])
         return Receipt(
             moved=[e for e in self.held.held() if str(e.original) in self.payload["moved"]],
@@ -413,7 +434,7 @@ def i_empty_the_basket(
     # sizes_before and lines_before are asked for here so that they are measured now.
     # Left to the step that checks it, the first was measured after undo and agreed
     # with anything.
-    return basket.empty_into(held)
+    return basket.empty_into(held, [item.shown for item in basket.items])
 
 
 @when("I undo", target_fixture="undone")

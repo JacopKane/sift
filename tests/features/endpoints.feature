@@ -38,6 +38,35 @@ Feature: What the browser can do
     When I empty the basket in the first tab, and put "Library/Caches" in it in the second meanwhile
     Then the answer to the first tab shows "Library/Caches" in the basket, and nothing else
 
+  Scenario Outline: An old tab empties nothing when the basket changed in another tab
+    Given two tabs that both show "<row>" in the basket
+    And since then, in the second tab, <what happened>
+    When I press Empty in the first tab
+    Then it is told that the basket changed in another tab, and nothing moved
+    And the answer shows the basket as the second tab left it
+    When I look at that basket in the first tab, and press Empty again
+    Then everything that basket shows is in the Trash, and everything else is where it was
+
+    Examples:
+      | row             | what happened                                                        |
+      | node_modules    | I put "target" in the basket too                                     |
+      | target          | I surveyed and picked it again after it grew                         |
+      | the rest of app | I surveyed and picked it again after its film went to another folder |
+
+  Scenario: A page that does not say what it shows empties nothing
+    Given two tabs that both show "node_modules" in the basket
+    When I press Empty in a page that was open before sift was updated
+    Then it is told to load the page again, and nothing moved
+    When I empty the basket in the first tab, and press Empty in that old page again
+    Then "node_modules" moved once, and the old page is told that nothing was left to move
+
+  Scenario: What another tab adds while an emptying waits for its turn stays
+    Given two tabs that both show "node_modules" in the basket
+    And the second tab is emptying it, and has to wait for another sift
+    When I press Empty in the first tab too, and "target" is put in the basket before its turn
+    Then the second tab moved "node_modules", and nothing else
+    And the first tab is told that the basket changed, and shows only "target", which is where it was
+
   Scenario: An emptying counts what I picked, not every file in it
     Given I picked "node_modules", "Documents", the contract in Documents, "target" and the loose files in Downloads
     And two of the loose files are locked, and nobody may change the folder that holds "target"

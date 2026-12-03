@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -836,7 +836,7 @@ class SiftOfItsOwn(OpenPage):
     def _press_empty(self) -> None:
         # No answer comes when sift is killed, and that is what one scenario does.
         with suppress(httpx2.TransportError):
-            self.answer = self.client.post("/api/basket/empty", params={"root": str(self.root)})
+            self.answer = self.press_empty()
 
     def empty_until_the_first_files_moved(self) -> None:
         self.emptying.start()
@@ -944,17 +944,17 @@ def second_sift(client: TestClient, held: Quarantine, machine: Machine) -> OpenP
 
 @when("a second sift empties node_modules", target_fixture="second_answer")
 def second_sift_empties(first_sift: SiftOfItsOwn, second_sift: OpenPage) -> dict[str, Any]:
-    return _while_emptying(first_sift, second_sift, "/api/basket/empty")
+    return _while_emptying(first_sift, second_sift.press_empty)
 
 
 @when("a second sift undoes", target_fixture="second_answer")
 def second_sift_undoes(first_sift: SiftOfItsOwn, second_sift: OpenPage) -> dict[str, Any]:
-    return _while_emptying(first_sift, second_sift, "/api/undo")
+    return _while_emptying(first_sift, lambda: second_sift.client.post("/api/undo"))
 
 
 @when("another tab of the same sift undoes", target_fixture="second_answer")
 def another_tab_undoes(first_sift: SiftOfItsOwn) -> dict[str, Any]:
-    return _while_emptying(first_sift, first_sift, "/api/undo")
+    return _while_emptying(first_sift, lambda: first_sift.client.post("/api/undo"))
 
 
 @when(
@@ -966,7 +966,7 @@ def another_tab_empties_too(first_sift: SiftOfItsOwn, machine: Machine) -> dict[
     assert "event: done" in page.client.get("/api/survey", params={"root": str(page.root)}).text
     taken = page.take(page.root / "node_modules", taking="folder")
     assert taken.status_code == 200, taken.text
-    return _while_emptying(first_sift, page, "/api/basket/empty")
+    return _while_emptying(first_sift, page.press_empty)
 
 
 @then("what the second emptying moved is node_modules, and nothing else was tried twice")
@@ -974,9 +974,9 @@ def second_moved_only_node_modules(second_answer: dict[str, Any], machine: Machi
     assert second_answer["moved"] == [str(machine.path("Sites/client-app/node_modules"))]
 
 
-def _while_emptying(first: SiftOfItsOwn, second: OpenPage, press: str) -> dict[str, Any]:
+def _while_emptying(first: SiftOfItsOwn, press: Callable[[], Any]) -> dict[str, Any]:
     assert 0 < len(first.still_in_place()) < 5000, "the emptying is not in its middle"
-    answer = second.client.post(press, params={"root": str(second.root)})
+    answer = press()
     stayed_until_then = len(first.still_in_place())
     assert answer.status_code == 200, answer.text
     return {**answer.json(), "stayed_until_then": stayed_until_then}

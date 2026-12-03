@@ -20,13 +20,14 @@ import pytest
 from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
-from sift.quarantine import Quarantine
+from sift.quarantine import Quarantine, Receipt
 from tests.machine import KB, Machine
 from tests.steps.conftest import (
     OpenPage,
     busy_with,
     layout,
     only_on_a_mac,
+    press_empty,
     run,
     small_enough_to_be_loose,
 )
@@ -68,8 +69,8 @@ def browser_baskets(
 
 
 @when("the browser empties the basket", target_fixture="emptied")
-def browser_empties(client: TestClient, machine: Machine) -> dict[str, Any]:
-    response = client.post("/api/basket/empty", params={"root": str(machine.root)})
+def browser_empties(client: TestClient, machine: Machine, reply: Any) -> dict[str, Any]:
+    response = press_empty(client, machine.root, basket=reply.json())
     assert response.status_code == 200, response.text
     return dict(response.json())
 
@@ -309,8 +310,7 @@ def basket_and_earlier_emptying(
     client: TestClient, machine: Machine, held: Quarantine
 ) -> dict[Path, bytes]:
     plan = browser_surveys_for_endpoints(client, machine)
-    browser_baskets(client, machine, plan, EMPTIED_EARLIER)
-    browser_empties(client, machine)
+    browser_empties(client, machine, browser_baskets(client, machine, plan, EMPTIED_EARLIER))
     reply = browser_baskets(client, machine, plan, NODE_MODULES)
 
     assert [item["path"] for item in reply.json()["items"]] == [str(machine.path(NODE_MODULES))]
@@ -329,10 +329,24 @@ def asks_sift_to(client: TestClient, machine: Machine, who: str, action: str) ->
             {"root": str(machine.path("Downloads")), "judge": "true"},
         ),
     }[action]
+    # Empty is sent with the basket the page shows, as sift's own page sends it, so
+    # only the guard can be what refuses a website.
     return [
-        client.request(method, url, params=params, headers=headers)
+        client.request(
+            method,
+            url,
+            params=params,
+            headers=headers,
+            json=_what_the_page_shows(client) if action == "empty the basket" else None,
+        )
         for headers in _headers_from(who)
     ]
+
+
+def _what_the_page_shows(client: TestClient) -> dict[str, Any]:
+    basket = client.get("/api/basket").json()
+    said = ("path", "size_bytes", "excluding")
+    return {"shown": [{key: item[key] for key in said} for item in basket["items"]]}
 
 
 @then(parsers.parse("sift answers {code:d}"))
@@ -603,8 +617,8 @@ def two_tabs_and_one_thing(
 
 
 @when("I load the first tab again", target_fixture="reply")
-def load_again(client: TestClient) -> Any:
-    return client.get("/api/basket")
+def load_again(tabs: tuple[OpenPage, OpenPage]) -> Any:
+    return tabs[0].load_basket()
 
 
 @then('it shows that "target" is in the basket, with its size and what it was judged to be')
@@ -613,7 +627,9 @@ def shows_target(reply: Any, tabs: tuple[OpenPage, OpenPage], machine: Machine) 
     target = machine.path("Sites/old-project/target")
     size = sum(path.stat().st_size for path in target.rglob("*") if path.is_file())
     assert reply.json() == {
-        "items": [{"path": str(target), "size_bytes": size, "verdict": "regenerable"}],
+        "items": [
+            {"path": str(target), "size_bytes": size, "verdict": "regenerable", "excluding": []}
+        ],
         "total_bytes": size,
     }
 
@@ -657,6 +673,235 @@ def answer_shows_what_is_held(
     assert basket == client.get("/api/basket").json()
 
 
+# ------------------------------------------- the basket changed in another tab ----
+
+
+NODE_MODULES, TARGET = "Sites/client-app/node_modules", "Sites/old-project/target"
+PICKED = {"node_modules": NODE_MODULES, "target": TARGET, "the rest of app": "Sites/app"}
+
+
+def _survey_and_pick(tab: OpenPage, machine: Machine, label: str) -> None:
+    """Press + next to that row. Only "the rest of app" needs an answer to be in the list."""
+    tab.survey(judged=[label] if label == "the rest of app" else [])
+    path = str(machine.path(PICKED[label]))
+    (row,) = [row for row in tab.rows() if path in row["paths"]]
+    shown = {"size_bytes": row["size_bytes"], "excluding": row["excluding"]}
+    assert tab.take(path, taking="row", **shown).status_code == 200
+
+
+@given(
+    parsers.parse('two tabs that both show "{label}" in the basket'),
+    target_fixture="tabs",
+)
+def two_tabs_that_show(
+    client: TestClient, held: Quarantine, machine: Machine, label: str
+) -> tuple[OpenPage, OpenPage]:
+    app_with(machine, "one big film")
+    first, second = (OpenPage(client, held, machine.path("Sites")) for _ in range(2))
+    _survey_and_pick(first, machine, label)
+    second.load_basket()
+    assert [item["path"] for item in second.basket["items"]] == [str(machine.path(PICKED[label]))]
+    return first, second
+
+
+@given('since then, in the second tab, I put "target" in the basket too')
+def put_target_in_too(tabs: tuple[OpenPage, OpenPage], machine: Machine) -> None:
+    _survey_and_pick(tabs[1], machine, "target")
+    assert len(tabs[1].basket["items"]) == 2
+
+
+@given("since then, in the second tab, I surveyed and picked it again after it grew")
+def picked_again_bigger(tabs: tuple[OpenPage, OpenPage], machine: Machine) -> None:
+    (machine.path(TARGET) / "newer.rlib").write_bytes(b"n" * 5 * KB)
+    _survey_and_pick(tabs[1], machine, "target")
+    _differ_only_in("size_bytes", tabs)
+
+
+@given(
+    "since then, in the second tab, I surveyed and picked it again "
+    "after its film went to another folder"
+)
+def picked_again_with_the_film_elsewhere(tabs: tuple[OpenPage, OpenPage], machine: Machine) -> None:
+    app = machine.path("Sites/app")
+    (app / "films").mkdir()
+    (app / "holiday/film.iso").rename(app / "films/film.iso")
+    _survey_and_pick(tabs[1], machine, "the rest of app")
+    _differ_only_in("excluding", tabs)
+
+
+def _differ_only_in(what: str, tabs: tuple[OpenPage, OpenPage]) -> None:
+    (first,), (second,) = (tab.basket["items"] for tab in tabs)
+    assert {key for key in first if first[key] != second[key]} == {what}
+
+
+@when("I press Empty in the first tab", target_fixture="refusal")
+def press_empty_in_the_first_tab(
+    tabs: tuple[OpenPage, OpenPage], lay_of_sites: dict[str, Any]
+) -> Any:
+    return tabs[0].press_empty()
+
+
+@pytest.fixture
+def lay_of_sites(machine: Machine) -> dict[str, Any]:
+    """What is in Sites at the moment a step first asks for it."""
+    return layout(machine.path("Sites"))
+
+
+@then("it is told that the basket changed in another tab, and nothing moved")
+def told_that_it_changed(
+    refusal: Any, machine: Machine, held: Quarantine, lay_of_sites: dict[str, Any]
+) -> None:
+    _is_told_that_it_changed(refusal)
+    assert layout(machine.path("Sites")) == lay_of_sites
+    assert held.held() == []
+
+
+def _is_told_that_it_changed(refusal: Any) -> None:
+    assert refusal.status_code == 409, refusal.text
+    said = refusal.json()["detail"]
+    assert "changed in another tab" in said and "nothing moved" in said
+    assert "press Empty again" in said
+
+
+@then("the answer shows the basket as the second tab left it")
+def shows_what_the_second_left(refusal: Any, tabs: tuple[OpenPage, OpenPage]) -> None:
+    assert refusal.json()["basket"] == tabs[1].basket
+    assert tabs[1].load_basket().json() == refusal.json()["basket"]
+
+
+@when("I look at that basket in the first tab, and press Empty again")
+def look_and_press_again(refusal: Any, tabs: tuple[OpenPage, OpenPage]) -> None:
+    tabs[0].basket = refusal.json()["basket"]
+    assert tabs[0].empty().refused == []
+
+
+@then("everything that basket shows is in the Trash, and everything else is where it was")
+def only_what_it_shows_moved(
+    refusal: Any,
+    machine: Machine,
+    held: Quarantine,
+    tabs: tuple[OpenPage, OpenPage],
+    lay_of_sites: dict[str, Any],
+) -> None:
+    sites = machine.path("Sites")
+
+    def goes(path: Path) -> bool:
+        return any(
+            path.is_relative_to(item["path"])
+            and not any(
+                path.is_relative_to(kept) or Path(kept).is_relative_to(path)
+                for kept in item["excluding"]
+            )
+            for item in refusal.json()["basket"]["items"]
+        )
+
+    assert layout(sites) == {
+        name: seen for name, seen in lay_of_sites.items() if not goes(sites / name)
+    }
+    assert all(line.held_at.exists() for line in held.held())
+    assert tabs[0].basket["items"] == []
+
+
+@when("I press Empty in a page that was open before sift was updated", target_fixture="refusal")
+def press_empty_in_an_old_page(
+    client: TestClient, machine: Machine, lay_of_sites: dict[str, Any]
+) -> Any:
+    # Such a page sends nothing else.
+    return client.post("/api/basket/empty", params={"root": str(machine.path("Sites"))})
+
+
+@then("it is told to load the page again, and nothing moved")
+def told_to_load_again(
+    refusal: Any,
+    machine: Machine,
+    held: Quarantine,
+    tabs: tuple[OpenPage, OpenPage],
+    lay_of_sites: dict[str, Any],
+) -> None:
+    assert refusal.status_code == 409, refusal.text
+    said = refusal.json()["detail"]
+    # Such a page shows only these words, and pressing Empty again would not help there.
+    assert "oad the page again" in said and "nothing moved" in said
+    assert layout(machine.path("Sites")) == lay_of_sites
+    assert held.held() == []
+    assert refusal.json()["basket"] == tabs[0].load_basket().json() == tabs[1].basket
+
+
+@when(
+    "I empty the basket in the first tab, and press Empty in that old page again",
+    target_fixture="second_answer",
+)
+def empty_and_press_in_the_old_page(
+    client: TestClient, machine: Machine, tabs: tuple[OpenPage, OpenPage]
+) -> Any:
+    assert tabs[0].empty().refused == []
+    return client.post("/api/basket/empty", params={"root": str(machine.path("Sites"))})
+
+
+@then('"node_modules" moved once, and the old page is told that nothing was left to move')
+def moved_once(second_answer: Any, held: Quarantine, machine: Machine) -> None:
+    assert second_answer.status_code == 200, second_answer.text
+    assert second_answer.json()["rows"] == _rows()
+    assert second_answer.json()["refused"] == []
+    assert [line.original for line in held.held()] == [machine.path(NODE_MODULES)]
+
+
+@given(
+    "the second tab is emptying it, and has to wait for another sift",
+    target_fixture="waiting",
+)
+def second_tab_waits(
+    tabs: tuple[OpenPage, OpenPage], held: Quarantine
+) -> Iterator[tuple[ThreadPoolExecutor, int, Future[Receipt]]]:
+    with ThreadPoolExecutor() as pool, busy_with(held) as lock:
+        emptying = pool.submit(tabs[1].empty)
+        time.sleep(0.5)
+        assert not emptying.done()
+        yield pool, lock, emptying
+
+
+@when(
+    'I press Empty in the first tab too, and "target" is put in the basket before its turn',
+    target_fixture="refusal",
+)
+def target_added_before_its_turn(
+    client: TestClient,
+    held: Quarantine,
+    machine: Machine,
+    tabs: tuple[OpenPage, OpenPage],
+    waiting: tuple[ThreadPoolExecutor, int, Future[Receipt]],
+) -> Any:
+    pool, lock, _ = waiting
+    pressed = pool.submit(tabs[0].press_empty)
+    time.sleep(0.5)
+    assert not pressed.done()
+    third = OpenPage(client, held, machine.path("Sites"))
+    _survey_and_pick(third, machine, "target")
+    assert len(third.basket["items"]) == 2
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    return pressed.result(timeout=30)
+
+
+@then('the second tab moved "node_modules", and nothing else')
+def second_moved_node_modules(
+    waiting: tuple[ThreadPoolExecutor, int, Future[Receipt]], held: Quarantine, machine: Machine
+) -> None:
+    _, _, emptying = waiting
+    assert emptying.result(timeout=30).refused == []
+    assert [line.original for line in held.held()] == [machine.path(NODE_MODULES)]
+
+
+@then(
+    'the first tab is told that the basket changed, and shows only "target", which is where it was'
+)
+def told_and_shows_target(refusal: Any, machine: Machine, client: TestClient) -> None:
+    _is_told_that_it_changed(refusal)
+    basket = refusal.json()["basket"]
+    assert [item["path"] for item in basket["items"]] == [str(machine.path(TARGET))]
+    assert basket == client.get("/api/basket").json()
+    assert machine.path(TARGET).exists()
+
+
 LOOSE = "loose files in Downloads"
 
 
@@ -677,9 +922,6 @@ def _pick(page: OpenPage, machine: Machine, *relpaths: str) -> None:
     page.put_row_in_basket(LOOSE)
     for relpath in relpaths:
         assert page.take(machine.path(relpath), taking="folder").status_code == 200
-
-
-NODE_MODULES, TARGET = "Sites/client-app/node_modules", "Sites/old-project/target"
 
 
 @given(
