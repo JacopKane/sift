@@ -51,6 +51,8 @@ Rules:
 
 _EXTENSIONS_SHOWN = 6
 
+_LEAST_CAREFUL_FIRST = [Verdict.REGENERABLE, Verdict.REVIEW, Verdict.IRREPLACEABLE]
+
 
 class _Judgement(BaseModel):
     """What comes back over the wire.
@@ -92,33 +94,39 @@ def classify(
 def answers_from(
     judgements: Sequence[_Judgement], candidates: Sequence[Candidate]
 ) -> list[Classification]:
-    """Turn the model's reply into answers about *candidates*."""
+    """Turn the model's reply into answers about *candidates*, one for each at most."""
     # Sizes and labels come back from the candidate, never from the tree. A
     # remainder candidate is smaller than the directory it names, and looking it up
     # again would silently re-count the files broken out of it.
-    offered = {str(candidate.path): candidate for candidate in candidates}
+    # Matched as paths, because a model writes "app/" for "app". Compared as text, that
+    # matched nothing, and the row lost the list of what it leaves alone.
+    offered = {candidate.path: candidate for candidate in candidates}
+    answers = [_answer(judgement, offered.get(Path(judgement.path))) for judgement in judgements]
 
-    # Deliberately not filtered against the offered set: if the model answers about
-    # something nobody asked, that is a fact worth failing a test over rather than
-    # quietly discarding.
-    return [
-        Classification(
-            path=Path(judgement.path),
-            verdict=judgement.verdict,
-            reason=judgement.reason,
-            restore=judgement.restore,
-            label=_of(offered, judgement.path, "label", Path(judgement.path).name),
-            size_bytes=_of(offered, judgement.path, "size_bytes", 0),
-            excluding=_of(offered, judgement.path, "excluding", []),
-            covered_files=_of(offered, judgement.path, "covered_files", []),
-        )
-        for judgement in judgements
-    ]
+    # A later one replaces an earlier one here, so the most careful answer stays.
+    asked = {
+        answer.path: answer
+        for answer in sorted(answers, key=lambda one: _LEAST_CAREFUL_FIRST.index(one.verdict))
+        if answer.asked
+    }
+    # Deliberately marked and not dropped: if the model answers about something nobody
+    # asked, that is a fact worth failing a test over rather than quietly discarding.
+    return [*asked.values(), *(answer for answer in answers if not answer.asked)]
 
 
-def _of(offered: dict[str, Candidate], path: str, field: str, fallback: Any) -> Any:
-    candidate = offered.get(path)
-    return getattr(candidate, field) if candidate else fallback
+def _answer(judgement: _Judgement, candidate: Candidate | None) -> Classification:
+    path = Path(judgement.path)
+    return Classification(
+        path=path,
+        verdict=judgement.verdict,
+        reason=judgement.reason,
+        restore=judgement.restore,
+        label=candidate.label if candidate else path.name,
+        size_bytes=candidate.size_bytes if candidate else 0,
+        excluding=candidate.excluding if candidate else [],
+        covered_files=candidate.covered_files if candidate else [],
+        asked=candidate is not None,
+    )
 
 
 @lru_cache(maxsize=1)

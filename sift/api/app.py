@@ -27,7 +27,7 @@ from sift.catalog import load_catalog
 from sift.classify import classify
 from sift.config import settings
 from sift.duplicates import find_duplicates
-from sift.models import Classification, Plan, ScanNode, Verdict
+from sift.models import Candidate, Classification, Plan, ScanNode, Verdict
 from sift.places import places
 from sift.plan import answers_left, build_plan, nodes_by_path
 from sift.quarantine import Quarantine, seen_at, size_of
@@ -159,6 +159,8 @@ class Surveys:
         # moved it is coloured already, and a verdict whose answer is gone would come
         # back as a row for the whole folder.
         _clear_answers(tree)
+        # The map and the basket must never see an answer nobody asked for.
+        answers = [answer for answer in answers if answer.asked]
         plan = build_plan(tree, answers)
 
         # Now colour the tree, so the map shows what the model decided. Without this
@@ -489,6 +491,7 @@ def _walk_and_judge(
     surveys.answers[str(root)] = []
     surveys.trees[str(root)] = tree
 
+    candidates: list[Candidate] = []
     judgements: list[Classification] = []
     note = ""
     if judge:
@@ -511,17 +514,45 @@ def _walk_and_judge(
                     "is below; check your key in .env and survey again for the rest."
                 )
 
+    yield _done(surveys, root, tree, candidates, judgements, note)
+
+
+def _done(
+    surveys: Surveys,
+    root: Path,
+    tree: ScanNode,
+    candidates: Sequence[Candidate],
+    judgements: list[Classification],
+    note: str = "",
+) -> dict[str, str]:
+    """Store the survey with what the model said, and tell the page."""
     plan = surveys.keep(str(root), tree, judgements)
-    yield {
+    return {
         "event": "done",
         "data": json.dumps(
             {
                 "plan": _for_page(plan),
                 "chart": _chart(tree, tree.size_bytes),
-                "note": note,
+                "note": note or _about_the_answers(candidates, judgements),
             }
         ),
     }
+
+
+def _about_the_answers(
+    candidates: Sequence[Candidate], judgements: Sequence[Classification]
+) -> str:
+    """What the page says when the model did not answer exactly what it was asked."""
+    ignored = sum(not judgement.asked for judgement in judgements)
+    unanswered = len(candidates) - (len(judgements) - ignored)
+    said = []
+    if ignored:
+        was, it = ("answer was", "it") if ignored == 1 else ("answers were", "them")
+        said.append(f"{ignored} {was} ignored, because sift had not asked for {it}.")
+    if unanswered:
+        got = "thing got no answer and is" if unanswered == 1 else "things got no answer and are"
+        said.append(f"{unanswered} {got} not in the list. Survey again to ask the model once more.")
+    return " ".join(said)
 
 
 def _forget(tree: ScanNode, moved: list[Path]) -> None:
