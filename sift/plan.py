@@ -29,7 +29,8 @@ def build_plan(
     judged = [
         (nodes[classification.path], classification)
         for classification in classifications
-        if classification.path in nodes  # or the model answered about another disk
+        # Left out is what nobody asked about, and what is not in this tree.
+        if classification.asked and classification.path in nodes
     ]
     items = [*_from_catalog(tree, judged), *_from_model(judged)]
 

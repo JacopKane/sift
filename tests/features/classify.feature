@@ -4,9 +4,11 @@ Feature: Asking a model about what the catalog could not name
   genuinely ambiguous — a folder of unknown provenance, a Downloads directory
   that could hold anything — and that is the only place a model earns its cost.
 
-  These scenarios call the real model over the network. Nothing here is faked,
-  because a fake would only ever prove the fake works, and the assertion worth
-  having is that a folder of client deliverables never comes back disposable.
+  The scenarios marked slow call the real model over the network. Nothing here is
+  faked, because a fake would only ever prove the fake works, and the assertion worth
+  having is that a folder of client deliverables never comes back disposable. The
+  others ask no model. They give an answer written by hand to the code that reads a
+  real one.
 
   Background:
     Given a machine that looks like a developer's Mac
@@ -68,3 +70,44 @@ Feature: Asking a model about what the catalog could not name
     When I survey the machine
     Then each candidate says when it was last opened
     And the model is shown that in words it can reason about
+
+  Scenario: A model answer cannot widen what moves
+    Given a folder "app" whose loose files the model is asked about, and whose "src" a rule protects
+    And an answer that spells the folder "app/", judges it twice, and also judges "src", which nobody asked about
+    When sift builds the plan from that answer
+    Then the row still leaves "src" alone, and "src" is still listed as something that can't be replaced
+    And the more careful of the two verdicts on "app" counts
+    And the page says that one answer was ignored
+    And a test can still see that the model judged "src"
+
+  Scenario Outline: When a folder is judged twice, the more careful answer counts as a whole
+    Given a folder "app" whose loose files the model is asked about, and whose "src" a rule protects
+    And an answer that calls "app" <one thing>, and then <another>
+    When sift builds the plan from that answer
+    Then the only row for "app" says <what counts>, with the reason and the way back of that answer
+    And it says the same when the model gives the two in the other order
+
+    Examples:
+      | one thing   | another       | what counts   |
+      | regenerable | review        | review        |
+      | regenerable | irreplaceable | irreplaceable |
+      | review      | irreplaceable | irreplaceable |
+
+  Scenario: An answer that fits nothing sift asked about changes nothing
+    Given a folder "app" whose loose files the model is asked about, and whose "src" a rule protects
+    And an answer about everything sift asked about, except "app"
+    And that answer also calls each of these regenerable
+      | what it is about                  | how the model spells it                  |
+      | a file inside a folder it judged  | ~/Sites/client-app/mockups/home-v3.png   |
+      | a folder that a rule named        | ~/Sites/client-app/node_modules          |
+      | the surveyed folder itself        | ~/Sites                                  |
+      | a place outside the survey        | ~/Documents                              |
+      | "app" with capitals               | ~/Sites/APP                              |
+      | "app" by a way around             | ~/Sites/client-app/../app                |
+      | "app" without the folder it is in | app                                      |
+      | nothing                           |                                          |
+    When sift builds the plan from that answer
+    Then the list, the totals and the map are the same as without those 8
+    And the page says that 8 answers were ignored, and that 1 thing got no answer
+    When I press + on a row for each of those 8
+    Then sift answers each time that it is out of date, and the basket stays empty

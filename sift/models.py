@@ -141,6 +141,10 @@ class Classification(BaseModel):
     """Never optional. A verdict without a way back is exactly the information the
     user needed, so "cannot be restored" has to be said rather than left blank."""
 
+    asked: bool = True
+    """False when the model judged something sift did not ask about. Such an answer
+    makes no row and no colour on the map. It is kept so that a test can fail on it."""
+
 
 class PlanItem(BaseModel):
     """One decision, however many directories it covers."""
