@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
 from sift.quarantine import Quarantine
-from tests.machine import Machine
+from tests.machine import KB, Machine
 from tests.steps.conftest import OpenPage, layout, small_enough_to_be_loose
 
 scenarios("endpoints.feature")
@@ -51,6 +51,7 @@ def browser_baskets(
             "path": path,
             "taking": "row",
             "size_bytes": row["size_bytes"],
+            "excluding": row["excluding"],
         },
     )
 
@@ -457,3 +458,111 @@ def whole_folder_in_the_basket(
     assert [(item["path"], item["size_bytes"]) for item in reply.json()["items"]] == [
         (str(tabs[1].root / "old-site"), size)
     ]
+
+
+# ------------------------------------- a tab from before the last survey ----
+
+
+BIG_ENOUGH_FOR_A_ROW = 1200 * KB
+
+
+@given(parsers.parse('a project "app" with {what_is_in_it}'))
+def app_with(machine: Machine, what_is_in_it: str) -> None:
+    files = {
+        "one big film": {"holiday/film.iso": BIG_ENOUGH_FOR_A_ROW, "holiday/notes.txt": KB},
+        "two big films": {
+            "holiday/film.iso": BIG_ENOUGH_FOR_A_ROW,
+            "holiday/notes.txt": KB,
+            "other.iso": BIG_ENOUGH_FOR_A_ROW,
+        },
+        "its own node_modules": {"node_modules/react/index.js": 300 * KB},
+    }[what_is_in_it]
+    for name, size in {"package.json": KB, "README.md": 2 * KB, **files}.items():
+        place = machine.path("Sites/app") / name
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_bytes((name.encode() * size)[:size])
+
+
+def _row_of_app(tab: OpenPage) -> dict[str, Any]:
+    (row,) = [row for row in tab.rows() if row["paths"] == [str(tab.root / "app")]]
+    return row
+
+
+@given(
+    parsers.parse('a tab that shows the row "{row}", which leaves "{kept}" alone'),
+    target_fixture="old_tab",
+)
+def old_tab_shows(
+    client: TestClient, held: Quarantine, machine: Machine, row: str, kept: str
+) -> OpenPage:
+    tab = OpenPage(client, held, machine.path("Sites"))
+    tab.survey(judged=[row])
+    assert str(tab.root / "app" / kept) in tab.row(row)["excluding"]
+    return tab
+
+
+@given(
+    parsers.parse(
+        '"{kept}" is moved away, a second tab surveys and shows "{newer_row}", '
+        'and "{kept}" comes back'
+    ),
+    target_fixture="newer_tab",
+)
+def second_tab_surveys_without_it(
+    client: TestClient,
+    held: Quarantine,
+    machine: Machine,
+    old_tab: OpenPage,
+    kept: str,
+    newer_row: str,
+) -> OpenPage:
+    place, away = old_tab.root / "app" / kept, machine.path("moved away")
+    place.rename(away)
+    newer_tab = OpenPage(client, held, old_tab.root)
+    newer_tab.survey(judged=[newer_row])
+    away.rename(place)
+    # Or the size alone would tell the two apart, and this would show nothing.
+    assert _row_of_app(newer_tab)["size_bytes"] == _row_of_app(old_tab)["size_bytes"]
+    return newer_tab
+
+
+@when("I press + on that row in the first tab", target_fixture="replies")
+def press_plus_in_the_old_tab(old_tab: OpenPage) -> list[Any]:
+    row = _row_of_app(old_tab)
+    # The second press is the one a page sends that was opened before sift was
+    # updated. It does not say what the row leaves alone.
+    unsaid = old_tab.take(row["paths"][0], taking="row", size_bytes=row["size_bytes"])
+    return [old_tab.press_plus(row), unsaid]
+
+
+@then('the basket is still empty, and nothing in "app" moved')
+def basket_empty_and_app_as_it_was(old_tab: OpenPage, held: Quarantine) -> None:
+    assert not old_tab.client.delete("/api/basket").json()["items"]
+    assert layout(old_tab.root) == old_tab.before
+    assert held.held() == []
+
+
+@when(
+    "the second tab surveys once more, and I press + in the first tab again",
+    target_fixture="reply",
+)
+def survey_once_more_and_press(old_tab: OpenPage, newer_tab: OpenPage) -> Any:
+    row = _row_of_app(old_tab)
+    newer_tab.survey(judged=[row["label"]])
+    return old_tab.press_plus(row)
+
+
+@then(parsers.parse('that row is in the basket, and emptying it leaves "{kept}" where it is'))
+def emptying_leaves_it(old_tab: OpenPage, reply: Any, kept: str) -> None:
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["total_bytes"] == _row_of_app(old_tab)["size_bytes"]
+    receipt = old_tab.empty()
+    assert receipt.refused == []
+    assert receipt.freed_bytes == reply.json()["total_bytes"]
+    stayed = layout(old_tab.root / "app" / kept)
+    prefix = f"app/{kept}"
+    assert stayed == {
+        name.removeprefix(prefix).removeprefix("/") or ".": seen
+        for name, seen in old_tab.before.items()
+        if name == prefix or name.startswith(f"{prefix}/")
+    }

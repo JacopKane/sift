@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from stat import S_IFMT, S_ISREG
 
 from sift.models import ScanNode
 
@@ -76,6 +77,7 @@ def _walk_dir(
         is_dir=True,
         size_bytes=0,
         allocated_bytes=0,
+        led_to=Path(os.path.realpath(path)) if depth == 0 else None,
     )
 
     # The root is never pruned: the caller asked to look at it by name, so
@@ -235,6 +237,7 @@ def _scan_file(entry: os.DirEntry[str]) -> ScanNode:
         size_bytes=stat.st_size,
         allocated_bytes=stat.st_blocks * _BLOCK_SIZE,
         last_used=_last_used(stat),
+        special_type=None if S_ISREG(stat.st_mode) else S_IFMT(stat.st_mode),
     )
 
 

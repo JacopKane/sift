@@ -110,8 +110,17 @@ class Wanted(BaseModel):
     part: Part | None = None
     """What goes when the folder at *path* itself stays. None takes it whole."""
 
+    was_type: int | None = None
+    """The file type bits the survey saw at *path*, when it was no folder. Only a thing
+    of that type goes."""
+
     surveyed_folders: list[Path] = Field(default_factory=list)
-    """The folders the survey walked through to get to *path*, all of them real then."""
+    """The folders the survey walked through to get to *path*, and *path* itself when it
+    was one. None was a link then, except perhaps the one in *survey_top*."""
+
+    survey_top: tuple[Path, Path] | None = None
+    """The folder a person named for the survey, and where it led. It may be a link or
+    lie below one."""
 
 
 class Receipt(BaseModel):
@@ -128,7 +137,8 @@ class _Ready:
     wanted: Wanted
     size_bytes: int
     is_kind: Callable[[int], bool] | None
-    """What the survey saw it as, when it is in a part. None for a thing taken whole."""
+    """What it must still be. None for a folder taken whole, which is in the list of
+    surveyed folders, and for a thing that no survey saw."""
 
 
 class _CannotReadRecord(Exception):
@@ -183,8 +193,11 @@ class Quarantine:
         """Move each thing aside whole, or leave it whole and say why.
 
         With a part, the folder stays and only what the part names goes, each thing
-        under the same rule and with its own line. When a folder above it is a link by
-        now, the path leads to somebody else's files and nothing goes.
+        under the same rule and with its own line.
+
+        A surveyed link is followed while it leads where it did. When it leads elsewhere,
+        or a folder between it and the thing is a link by now, the path leads to somebody
+        else's files and nothing goes.
 
         One thing that stays does not strand the rest.
 
@@ -558,13 +571,13 @@ def _look_over(
 ) -> Iterator[_Ready | str]:
     """Each thing that goes, measured, or the reason why it stays."""
     if wanted.part is None:
-        yield _ready(wanted, wanted.path, None, places_of_the_record)
+        yield _ready(wanted, wanted.path, _same_type(wanted.was_type), places_of_the_record)
         return
     why_all_of_it_stays = _why_it_must_stay(wanted, wanted.path, None)
     if why_all_of_it_stays:
         yield why_all_of_it_stays
         return
-    links, unreadable = _links_in(wanted.path, wanted.part)
+    links, unreadable = _links_in(wanted, wanted.part)
     yield from unreadable
     kinds = {
         **dict.fromkeys(wanted.part.covered_folders, stat.S_ISDIR),
@@ -573,6 +586,10 @@ def _look_over(
     }
     for thing, is_kind in kinds.items():
         yield _ready(wanted, thing, is_kind, places_of_the_record)
+
+
+def _same_type(was_type: int | None) -> Callable[[int], bool] | None:
+    return None if was_type is None else lambda mode: stat.S_IFMT(mode) == was_type
 
 
 def _ready(
@@ -595,19 +612,28 @@ def _ready(
         return _why_it_stayed(thing, failure)
 
 
-def _links_in(folder: Path, part: Part) -> tuple[set[Path], list[str]]:
-    """The links lying directly in the opened folders, and why some cannot be read."""
+def _links_in(wanted: Wanted, part: Part) -> tuple[set[Path], list[str]]:
+    """The links lying directly in the opened folders, and why some cannot be read.
+
+    Links newer than the survey count too, because it lists no links at all. One in the
+    place of a file or folder the survey saw does not.
+    """
     links: set[Path] = set()
     unreadable: list[str] = []
     for opened in part.opened_folders:
         try:
-            if _is_still_inside(folder, opened):
+            if _is_still_inside(wanted, opened):
                 with os.scandir(opened) as entries:
                     links.update(Path(entry.path) for entry in entries if entry.is_symlink())
         except OSError as failure:
             unreadable.append(_why_it_stayed(opened, failure))
-    # A folder that was to stay, and is a link by now, stays as that link.
-    return links - {*part.excluding, *part.opened_folders}, unreadable
+    seen = {
+        *part.excluding,
+        *part.opened_folders,
+        *part.covered_files,
+        *part.covered_folders,
+    }
+    return links - seen, unreadable
 
 
 def _why_it_must_stay(
@@ -621,31 +647,43 @@ def _why_it_must_stay(
     try:
         if seen_at(wanted.path) is None:
             return f"{wanted.path} is not there"
-        if not _are_real_folders(wanted.surveyed_folders):
+        if not _are_as_surveyed(wanted.surveyed_folders, wanted.survey_top):
             return _not_what_the_survey_saw(wanted.path)
         if is_kind is None:
             return None
         seen = seen_at(thing)
         if seen is None:
             return f"{thing} is not there"
-        if is_kind(seen.st_mode) and _is_still_inside(wanted.path, thing.parent):
-            return None
+        if thing != wanted.path and not _is_still_inside(wanted, thing.parent):
+            return _not_what_the_survey_saw(thing)
     except OSError as failure:
         return _why_it_stayed(thing, failure)
+    if is_kind(seen.st_mode):
+        return None
+    # A row counts a pipe among its files, so it can be just what the survey saw.
+    if is_kind is stat.S_ISREG and not (stat.S_ISDIR(seen.st_mode) or stat.S_ISLNK(seen.st_mode)):
+        return f"{thing} is not an ordinary file, so it stayed where it is."
     return _not_what_the_survey_saw(thing)
 
 
-def _is_still_inside(folder: Path, inner: Path) -> bool:
-    """Whether *inner* is reached from *folder* through real folders and no link."""
-    return _are_real_folders(
-        accumulate(inner.relative_to(folder).parts, Path.joinpath, initial=folder)
-    )
+def _is_still_inside(wanted: Wanted, inner: Path) -> bool:
+    """Whether *inner* is reached from the folder that was chosen as the survey did."""
+    folder = wanted.path
+    ways = accumulate(inner.relative_to(folder).parts, Path.joinpath, initial=folder)
+    return _are_as_surveyed(ways, wanted.survey_top)
 
 
-def _are_real_folders(places: Iterable[Path]) -> bool:
-    return all(
-        (seen := seen_at(place)) is not None and stat.S_ISDIR(seen.st_mode) for place in places
-    )
+def _are_as_surveyed(folders: Iterable[Path], survey_top: tuple[Path, Path] | None) -> bool:
+    """Whether each is a real folder, and the surveyed one still leads where it did."""
+    for folder in folders:
+        place = folder
+        if survey_top and folder == survey_top[0]:
+            place = Path(os.path.realpath(folder))
+            if place != survey_top[1]:
+                return False
+        if (seen := seen_at(place)) is None or not stat.S_ISDIR(seen.st_mode):
+            return False
+    return True
 
 
 def _not_what_the_survey_saw(thing: Path) -> str:

@@ -212,7 +212,13 @@
 		const res = await fetch('/api/basket', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ root: surveyedRoot, path, taking, size_bytes: row?.size_bytes })
+			body: JSON.stringify({
+				root: surveyedRoot,
+				path,
+				taking,
+				size_bytes: row?.size_bytes,
+				excluding: row?.excluding
+			})
 		});
 		const body = await res.json();
 		if (!res.ok) {

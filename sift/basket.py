@@ -10,6 +10,7 @@ what is about to happen is legible right up to the moment it does.
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 from threading import Lock
 
@@ -65,18 +66,25 @@ class Basket:
             return receipt
 
 
-def item_for_row(tree: ScanNode, plan: Plan | None, path: Path, size_bytes: int | None) -> Item:
+def item_for_row(
+    tree: ScanNode,
+    plan: Plan | None,
+    path: Path,
+    size_bytes: int | None,
+    excluding: list[Path] | None,
+) -> Item:
     """Build a basket item that takes exactly what the plan's row for *path* says.
 
-    Raises KeyError when the last plan has no such row of *size_bytes*, which is what
-    the page shows next to it. The path alone cannot tell a row from an older one: the
-    row for the rest of a folder can have become the row for all of it.
+    Raises KeyError when the last plan has no such row of *size_bytes* that leaves
+    *excluding* alone, which is what the page shows. Path and size are not enough. When
+    something the row leaves alone was away during a newer survey, the newer row can
+    have the same path and size, and would take it.
     """
     row = next(
         (
             row
             for row in ([*plan.proposals, *plan.irreplaceable] if plan else [])
-            if path in row.paths and row.size_bytes == size_bytes
+            if path in row.paths and (row.size_bytes, row.excluding) == (size_bytes, excluding)
         ),
         None,
     )
@@ -85,14 +93,9 @@ def item_for_row(tree: ScanNode, plan: Plan | None, path: Path, size_bytes: int 
 
     node = nodes_by_path(tree)[path]
     part = _part_of(node, row)
-    return Item(
-        path=path,
-        # A row from a rule can hold several folders, and this takes one of them.
-        size_bytes=row.size_bytes if part else node.size_bytes,
-        verdict=row.verdict,
-        part=part,
-        surveyed_folders=_surveyed_folders(tree, path),
-    )
+    # A row from a rule can hold several folders, and this takes one of them.
+    size_taken = row.size_bytes if part else node.size_bytes
+    return _item(tree, node, size_taken, row.verdict, part)
 
 
 def _part_of(node: ScanNode, row: PlanItem) -> Part | None:
@@ -110,9 +113,25 @@ def _part_of(node: ScanNode, row: PlanItem) -> Part | None:
     return None
 
 
-def _surveyed_folders(tree: ScanNode, path: Path) -> list[Path]:
-    # Not the surveyed folder itself. A person can name a link there, and means it.
-    return [folder for folder in path.parents if tree.path in folder.parents]
+def _item(
+    tree: ScanNode,
+    node: ScanNode,
+    size_bytes: int,
+    verdict: Verdict | None,
+    part: Part | None = None,
+) -> Item:
+    """Put together an item, with what the survey saw there to compare with later."""
+    path = node.path
+    folders = [*([path] if node.is_dir else []), *path.parents]
+    return Item(
+        path=path,
+        size_bytes=size_bytes,
+        verdict=verdict,
+        part=part,
+        was_type=None if node.is_dir else node.special_type or stat.S_IFREG,
+        surveyed_folders=[folder for folder in folders if folder.is_relative_to(tree.path)],
+        survey_top=(tree.path, tree.led_to) if tree.led_to else None,
+    )
 
 
 def item_for(tree: ScanNode, path: Path) -> Item:
@@ -128,12 +147,7 @@ def item_for(tree: ScanNode, path: Path) -> Item:
     while stack:
         node, above = stack.pop()
         if node.path == path:
-            return Item(
-                path=path,
-                size_bytes=node.size_bytes,
-                verdict=node.verdict or above,
-                surveyed_folders=_surveyed_folders(tree, path),
-            )
+            return _item(tree, node, node.size_bytes, node.verdict or above)
         # Only irreplaceable is inherited: "this cache rebuilds itself" says
         # nothing about a particular file inside it, but "this cannot be replaced"
         # does.

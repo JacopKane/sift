@@ -272,15 +272,16 @@ class OpenPage:
         return found[0]
 
     def press_plus(self, row: dict[str, Any]) -> Any:
-        return self.take(row["paths"][0], taking="row", size_bytes=row["size_bytes"])
+        shown = {"size_bytes": row["size_bytes"], "excluding": row["excluding"]}
+        return self.take(row["paths"][0], taking="row", **shown)
 
-    def take(self, path: str | Path, taking: str | None, size_bytes: int | None = None) -> Any:
+    def take(self, path: str | Path, taking: str | None, **shown: Any) -> Any:
         self.before = self.before or layout(self.root)
         says = {
             "root": str(self.root),
             "path": str(path),
             "taking": taking,
-            "size_bytes": size_bytes,
+            **shown,
         }
         return self.client.post(
             "/api/basket", json={key: said for key, said in says.items() if said is not None}
