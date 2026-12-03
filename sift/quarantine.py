@@ -22,10 +22,12 @@ import stat
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from itertools import accumulate
+from enum import Enum, auto
+from itertools import accumulate, groupby
 from pathlib import Path
+from typing import NamedTuple
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -80,6 +82,14 @@ class Reclaimed(BaseModel):
     emptying: str | None = None
     """Which emptying it moved in. An older sift did not write this down."""
 
+    inode: int | None = None
+    """Which thing it is, because something else can be at its place in the bin by now.
+    On a Mac's own disks it survives a rename and a remount. The device number may not."""
+
+    parent_led_to: Path | None = None
+    """The folder it came out of, with every link followed. An older sift did not write
+    this down."""
+
 
 class Part(BaseModel):
     """What may go out of a folder that stays.
@@ -128,6 +138,10 @@ class Receipt(BaseModel):
     freed_bytes: int = 0
     refused: list[str] = Field(default_factory=list)
 
+    already_back: list[Path] = Field(default_factory=list)
+    """What undo found in its old place. Either it never left, or it went back earlier, and
+    the record still named it."""
+
 
 @dataclass(frozen=True)
 class _Ready:
@@ -139,6 +153,43 @@ class _Ready:
     is_kind: Callable[[int], bool] | None
     """What it must still be. None for a folder taken whole, which is in the list of
     surveyed folders, and for a thing that no survey saw."""
+
+
+class _Record(NamedTuple):
+    lines: list[Reclaimed]
+
+    places: set[Path]
+    """Every place in the bin that a line of either record names, old ones too."""
+
+    complaints: list[str]
+    """What the person should know when a record could not be read."""
+
+
+class _Fate(Enum):
+    """What undo found out about one line. Only a kept line stays in the record."""
+
+    RESTORED = auto()
+    ALREADY_BACK = auto()
+    GONE = auto()
+    TAKEN_AGAIN = auto()
+    """A newer line says where it is."""
+    KEPT = auto()
+
+
+class _Outcome(NamedTuple):
+    fate: _Fate
+    why: str | None = None
+
+
+@dataclass(frozen=True)
+class _Newer:
+    """What undo knows from the newer lines, which it went through first."""
+
+    places: set[Path] = field(default_factory=set)
+    things: set[tuple[Path, int | None]] = field(default_factory=set)
+
+    not_back: dict[Path, Path] = field(default_factory=dict)
+    """The real place of each thing that is not back, and the same place as its line has it."""
 
 
 class _CannotReadRecord(Exception):
@@ -174,7 +225,7 @@ class Quarantine:
         return cls(native_bin(), record=OURS / RECORD)
 
     def held(self) -> list[Reclaimed]:
-        return self._read()[0]
+        return self._read().lines
 
     def reclaim(
         self,
@@ -243,14 +294,18 @@ class Quarantine:
 
     def _write_down_and_move(self, ready: Sequence[_Ready]) -> Receipt:
         """One emptying, with the lock held. Every line is written once, then things move."""
-        lines, complaints = self._read()
-        slots = self._slots_for(ready)
+        lines, places, complaints = self._read()
+        slots = self._slots_for(ready, self._names_of(places))
         placed = [(item, slot) for item in ready if (slot := slots[item.wanted.path])]
         refused = [_no_safe_place(path) for path, slot in slots.items() if slot is None]
         if not placed:
             return Receipt(refused=[*complaints, *refused])
 
         now, emptying = datetime.now(UTC).isoformat(), uuid4().hex
+        led_to = {
+            parent: Path(os.path.realpath(parent))
+            for parent in {item.thing.parent for item, _ in placed}
+        }
         planned = [
             Reclaimed(
                 original=item.thing,
@@ -259,10 +314,18 @@ class Quarantine:
                 at=now,
                 verdict=item.wanted.verdict,
                 emptying=emptying,
+                inode=_inode_at(item.thing),
+                parent_led_to=led_to[item.thing.parent],
             )
             for item, slot in placed
         ]
         self._write([*lines, *planned])
+        # Asked again, because another sift may have replaced the record since the first
+        # time, and the line above just did. Nobody else can while we hold the lock.
+        try:
+            places_of_the_record = self._places_of_the_record()
+        except OSError as failure:
+            raise _CannotReadRecord from failure
 
         folders = {slot for item, slot in placed if item.wanted.part}
         not_needed = {folder for folder in folders if _made_new_folder(folder)}
@@ -272,9 +335,11 @@ class Quarantine:
             if slot in not_made:
                 refused.append(_no_safe_place(item.wanted.path))
                 continue
-            why_it_stayed = _rename(item, line)
+            why_it_stayed = _rename(item, line, places_of_the_record)
             if why_it_stayed is None:
-                moved.append(line)
+                # The inode can be new. An app may have saved the file since we wrote the
+                # line, and an empty file on an exFAT disk gets another one when it moves.
+                moved.append(_with_inode_in_the_bin(line))
                 continue
             refused.append(why_it_stayed)
             if item.wanted.part:
@@ -283,7 +348,7 @@ class Quarantine:
         for folder in not_needed:
             self._remove_empty_folders(folder)
 
-        if len(moved) < len(planned):
+        if moved != planned:
             # When this fails, the extra lines name things that are not in the bin.
             # Undo leaves those alone, and everything that moved has its line.
             with suppress(_CannotWriteRecord):
@@ -315,34 +380,71 @@ class Quarantine:
         return Receipt(refused=[f"Nothing was put back, because {why}."])
 
     def _put_everything_back(self) -> Receipt:
-        lines, refused = self._read()
+        lines, _, refused = self._read()
         restored: list[Reclaimed] = []
+        already_back: list[Path] = []
         still_held: list[Reclaimed] = []
-        for entry in reversed(lines):
-            try:
-                emptied = seen_at(entry.held_at) is None
-            except OSError:
+        newer = _Newer()
+        for entry in _newest_first(lines):
+            outcome = self._put_back(entry, newer)
+            newer.places.add(entry.held_at)
+            newer.things.add((entry.original, entry.inode))
+            if outcome.why:
+                refused.append(outcome.why)
+            if outcome.fate is _Fate.KEPT:
                 still_held.append(entry)
-                refused.append(
-                    f"{entry.original} was not put back, because sift cannot tell whether "
-                    f"it is still in the Trash at {entry.held_at}."
-                )
-                continue
-            if emptied:
-                refused.append(f"{entry.original}: emptied from the bin before undo")
-                continue
-            why_not = _restore(entry)
-            if why_not:
-                still_held.append(entry)
-                refused.append(why_not)
-                continue
-            restored.append(entry)
-            self._remove_empty_folders(entry.held_at.parent)
+                newer.not_back[_real_place(entry)] = entry.original
+            elif outcome.fate is _Fate.ALREADY_BACK:
+                already_back.append(entry.original)
+            elif outcome.fate is _Fate.RESTORED:
+                restored.append(entry)
+                self._remove_empty_folders(entry.held_at.parent)
 
         # When this fails, the extra lines name things that are back.
         with suppress(_CannotWriteRecord):
             self._write(still_held[::-1])
-        return Receipt(moved=restored, freed_bytes=0, refused=refused)
+        return Receipt(moved=restored, freed_bytes=0, refused=refused, already_back=already_back)
+
+    def _put_back(self, entry: Reclaimed, newer: _Newer) -> _Outcome:
+        """Put one thing back if it is in the bin, and say what becomes of its line."""
+        try:
+            in_the_bin = self._seen_in_the_bin(entry.held_at)
+        except OSError:
+            return _kept(
+                f"{entry.original} was not put back, because sift cannot look into the "
+                f"Trash at {entry.held_at}."
+            )
+        if entry.inode is None:
+            # A line without an inode can only go by which line for this place is newest.
+            is_it = in_the_bin is not None and entry.held_at not in newer.places
+        else:
+            is_it = in_the_bin is not None and in_the_bin.st_ino == entry.inode
+            if not is_it and (entry.original, entry.inode) in newer.things:
+                return _Outcome(_Fate.TAKEN_AGAIN)
+        if in_the_bin is not None and not is_it:
+            return _kept(
+                f"{entry.original} was not put back, because what is at {entry.held_at} does "
+                "not look like the thing sift moved there. sift left it alone."
+            )
+        # If something is in the place of that folder now, it is a different folder.
+        outer = next((up for up in _real_place(entry).parents if up in newer.not_back), None)
+        if outer:
+            return _kept(
+                f"{entry.original} was not put back, because {newer.not_back[outer]} is not "
+                "back yet, and it came out of that."
+            )
+        if in_the_bin is None:
+            return _not_in_the_bin(entry)
+        why_not = _restore(entry)
+        return _kept(why_not) if why_not else _Outcome(_Fate.RESTORED)
+
+    def _seen_in_the_bin(self, place: Path) -> os.stat_result | None:
+        seen = seen_at(place)
+        if seen is None:
+            # Raises when the bin itself is gone. Then its disk is probably not mounted, and
+            # that does not mean it was emptied.
+            os.lstat(self.root)
+        return seen
 
     @contextmanager
     def _nobody_else(self) -> Iterator[None]:
@@ -363,8 +465,7 @@ class Quarantine:
                 raise _CannotWriteRecord from failure
             yield
 
-    def _read(self) -> tuple[list[Reclaimed], list[str]]:
-        """Every line there is, and what the person should know about reading them."""
+    def _read(self) -> _Record:
         try:
             ours = _lines_in(self.record_path)
         except Exception as failure:
@@ -373,11 +474,12 @@ class Quarantine:
         try:
             older = _lines_in(self.older_record_path)
         except Exception:
-            return ours or [], [
+            complaint = (
                 f"The record of an older sift at {self.older_record_path} could not be read, "
                 "so nothing was taken over from it."
-            ]
-        return _joined(ours, older or []), []
+            )
+            return _Record(ours or [], _places_in(ours), [complaint])
+        return _Record(_joined(ours, older or []), _places_in(ours) | _places_in(older), [])
 
     def _write(self, lines: Sequence[Reclaimed]) -> None:
         """Replace the record in one step, so that a half written one is never read."""
@@ -409,11 +511,22 @@ class Quarantine:
             "could not be read."
         )
 
-    def _slots_for(self, ready: Sequence[_Ready]) -> dict[Path, Path | None]:
+    def _names_of(self, places: Iterable[Path]) -> set[str]:
+        """The names at the top of the bin that *places* are at or under."""
+        return {
+            _as_one_name(place.relative_to(self.root).parts[0])
+            for place in places
+            if self.root in place.parents
+        }
+
+    def _slots_for(self, ready: Sequence[_Ready], named: set[str]) -> dict[Path, Path | None]:
         """A free place in the bin for each thing that was chosen, if there is one.
 
         Two directories can share a name — every node_modules does — so the slot
         is numbered rather than named after the source.
+
+        A name that a record still has is not free, even after the bin was emptied.
+        Undo would find the new thing where it looks for the old one.
         """
         slots: dict[Path, Path | None] = {}
         # Nothing has moved yet, so the disk cannot say what this emptying gave away.
@@ -421,7 +534,12 @@ class Quarantine:
         for path in dict.fromkeys(item.wanted.path for item in ready):
             numbers = not_given_away.setdefault(_as_one_name(path.name), iter(range(10_000)))
             slots[path] = next(
-                (slot for number in numbers if self._is_free(slot := self._slot(number, path))),
+                (
+                    slot
+                    for number in numbers
+                    if _as_one_name((slot := self._slot(number, path)).name) not in named
+                    and self._is_free(slot)
+                ),
                 None,
             )
         return slots
@@ -460,17 +578,41 @@ def _joined(ours: list[Reclaimed] | None, older: list[Reclaimed]) -> list[Reclai
     """Our lines, with those of an older sift that we do not have yet.
 
     The first time they all come. After that the older record still names what undo
-    has long put back, so a line comes only when its thing is in the bin.
+    has long put back, so a line comes only when its thing is in the bin. It also comes
+    when we have an earlier line for that place. An older sift takes only a free one, so
+    ours had left by then.
     """
     # It can name one place twice, when the Trash was emptied in between. What is
     # there now came with the newest line.
     new = list({line.held_at: line for line in older}.values())
     if ours is not None:
-        named = {line.held_at for line in ours}
-        new = [line for line in new if line.held_at not in named and _is_there(line.held_at)]
-    lines = [*(ours or []), *new]
+        named = {line.held_at: line.at for line in ours}
+        new = [
+            line
+            for line in new
+            if named.get(line.held_at, "") < line.at and _is_there(line.held_at)
+        ]
+    lines = [*(ours or []), *map(_with_inode_in_the_bin, new)]
     # Oldest first, which is what undo goes by.
     return sorted(lines, key=lambda line: line.at) if new else lines
+
+
+def _places_in(lines: list[Reclaimed] | None) -> set[Path]:
+    return {line.held_at for line in lines or []}
+
+
+def _inode_at(place: Path) -> int | None:
+    try:
+        seen = seen_at(place)
+    except OSError:
+        return None
+    return seen.st_ino if seen else None
+
+
+def _with_inode_in_the_bin(line: Reclaimed) -> Reclaimed:
+    """*line* with the thing that is in the bin now, if we can see one."""
+    inode = _inode_at(line.held_at)
+    return line if inode in (None, line.inode) else line.model_copy(update={"inode": inode})
 
 
 def _as_one_name(name: str) -> str:
@@ -497,13 +639,18 @@ def _made_new_folder(slot: Path) -> bool:
         return False
 
 
-def _rename(item: _Ready, line: Reclaimed) -> str | None:
+def _rename(
+    item: _Ready, line: Reclaimed, places_of_the_record: set[tuple[int, int]]
+) -> str | None:
     """Move one thing that is written down, or say why it stayed."""
     # Asked again just before, because waiting for the lock can take long.
     why_it_must_stay = _why_it_must_stay(item.wanted, item.thing, item.is_kind)
     if why_it_must_stay:
         return why_it_must_stay
     try:
+        seen = os.lstat(item.thing)
+        if (seen.st_dev, seen.st_ino) in places_of_the_record:
+            return _holds_the_record(item.thing)
         line.held_at.parent.mkdir(parents=True, exist_ok=True)
         # A rename replaces a file without asking.
         if seen_at(line.held_at) is not None:
@@ -514,15 +661,63 @@ def _rename(item: _Ready, line: Reclaimed) -> str | None:
     return None
 
 
+def _newest_first(lines: list[Reclaimed]) -> list[Reclaimed]:
+    """The last emptying first, and in each one a folder before what was in it.
+
+    Only when a folder is back can we see whether a thing is in its old place there.
+    """
+    # Each line of an older sift is an emptying of its own, also when two name one place.
+    emptyings = [list(same) for _, same in groupby(lines, lambda line: line.emptying or id(line))]
+    return [
+        line
+        for emptying in reversed(emptyings)
+        for line in sorted(emptying, key=lambda line: len(line.original.parts))
+    ]
+
+
+def _real_place(entry: Reclaimed) -> Path:
+    """Where it was, with the links followed if the line says where they led."""
+    return (entry.parent_led_to or entry.original.parent) / entry.original.name
+
+
+def _kept(why: str) -> _Outcome:
+    return _Outcome(_Fate.KEPT, why)
+
+
+def _not_in_the_bin(entry: Reclaimed) -> _Outcome:
+    """What became of a thing that has left the bin, or was never in it."""
+    try:
+        in_its_place = seen_at(entry.original)
+    except OSError:
+        return _kept(
+            f"{entry.original} is not in the Trash, and sift cannot tell what is in its old place."
+        )
+    if in_its_place is None:
+        return _Outcome(
+            _Fate.GONE,
+            f"{entry.original} is not in the Trash, and nothing is in its old place, so there "
+            "is nothing to put back.",
+        )
+    if in_its_place.st_ino == entry.inode:
+        return _Outcome(_Fate.ALREADY_BACK)
+    return _Outcome(
+        _Fate.GONE,
+        f"{entry.original} is not in the Trash, and something is in its old place, "
+        "which sift left alone.",
+    )
+
+
 def _restore(entry: Reclaimed) -> str | None:
     """Put one thing back, or say why it stays in the bin."""
     try:
         there = seen_at(entry.original)
     except OSError:
         return (
-            f"{entry.original} stayed in the Trash, because sift cannot tell whether "
-            "its old place is free."
+            f"{entry.original} stayed in the Trash, because sift cannot tell what is in its place."
         )
+    why_not_there = _why_the_folder_is_another(entry)
+    if why_not_there:
+        return f"{entry.original} stayed in the Trash, because {why_not_there}"
 
     was_empty_folder = there is not None and _removed_empty_folder(entry.original, there)
     if there is not None and not was_empty_folder:
@@ -539,6 +734,20 @@ def _restore(entry: Reclaimed) -> str | None:
             f"{entry.original} stayed in the Trash, because it could not be moved back: "
             f"{failure.strerror}"
         )
+    return None
+
+
+def _why_the_folder_is_another(entry: Reclaimed) -> str | None:
+    """Why the old folder no longer leads where it did, or None when it does.
+
+    A folder that is gone counts as the same one. Undo makes it again.
+    """
+    parent = entry.original.parent
+    leads_to = Path(os.path.realpath(parent))
+    if entry.parent_led_to is None and leads_to != Path(os.path.abspath(parent)):
+        return f"there is a link in {parent}, and an older sift did not write down where that led."
+    if entry.parent_led_to not in (None, leads_to):
+        return f"{parent} no longer leads to {entry.parent_led_to}."
     return None
 
 
@@ -604,7 +813,7 @@ def _ready(
     try:
         seen = os.lstat(thing)
         if (seen.st_dev, seen.st_ino) in places_of_the_record:
-            return f"{thing} holds sift's own record, so it stayed where it is."
+            return _holds_the_record(thing)
         # Measured first, because a folder that cannot be measured must not have
         # moved by the time we find out.
         return _Ready(thing, wanted, size_of(thing), is_kind)
@@ -688,6 +897,10 @@ def _are_as_surveyed(folders: Iterable[Path], survey_top: tuple[Path, Path] | No
 
 def _not_what_the_survey_saw(thing: Path) -> str:
     return f"{thing} is no longer what the survey saw, so it stayed where it is."
+
+
+def _holds_the_record(thing: Path) -> str:
+    return f"{thing} holds sift's own record, so it stayed where it is."
 
 
 def _not_written_down(path: Path) -> str:
