@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Thread
 from typing import IO, Any
@@ -26,15 +27,17 @@ from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
 from sift.models import ScanNode, Verdict
-from sift.quarantine import Quarantine, Receipt, Reclaimed, native_bin
+from sift.quarantine import Part, Quarantine, Receipt, Reclaimed, Wanted, native_bin
 from sift.survey import survey
 from tests.machine import KB, LOCKED, Machine
 from tests.older_sift.quarantine import Quarantine as OlderQuarantine
+from tests.older_sift.quarantine import Reclaimed as OlderReclaimed
 from tests.steps.conftest import (
     SIFTS_OWN,
     OpenPage,
     layout,
     only_on_a_mac,
+    quarantine_is_empty,
     run,
     small_enough_to_be_loose,
 )
@@ -128,10 +131,13 @@ def _with_an_older_line(machine: Machine, record: Path) -> Quarantine:
 @pytest.fixture(scope="session")
 def empty_disk(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The image of a small empty disk. Made once, because making one takes a second."""
+    return _disk_image(tmp_path_factory.mktemp("empty-disk") / "disk.dmg", "HFS+")
+
+
+def _disk_image(image: Path, kind: str) -> Path:
     if shutil.which("hdiutil") is None:
         pytest.skip("hdiutil is missing, so there is no second disk to mount")
-    image = tmp_path_factory.mktemp("empty-disk") / "disk.dmg"
-    run("hdiutil", "create", "-size", "5m", "-fs", "HFS+", "-volname", "disk", image)
+    run("hdiutil", "create", "-size", "5m", "-fs", kind, "-volname", "disk", image)
     return image
 
 
@@ -896,8 +902,14 @@ def every_file_is_somewhere(first_sift: SiftOfItsOwn, held: Quarantine) -> None:
 
 
 @when("I start sift again and undo")
-def start_again_and_undo(client: TestClient) -> None:
-    assert client.post("/api/undo").status_code == 200
+def start_again_and_undo(client: TestClient, first_sift: SiftOfItsOwn) -> None:
+    never_moved = {str(first_sift.root / name) for name in first_sift.still_in_place()}
+    answer = client.post("/api/undo")
+    assert answer.status_code == 200
+    # Nothing was emptied from the Trash, so the answer may not say so of anything.
+    assert answer.json()["refused"] == []
+    assert len(answer.json()["restored"]) == 5000 - len(never_moved)
+    assert set(answer.json()["already_back"]) == never_moved
 
 
 @then("all 5,000 files are back")
@@ -1294,3 +1306,805 @@ def _verdict_for(tree: ScanNode, path: Path) -> Verdict | None:
             return node.verdict
         stack.extend(node.children)
     return None
+
+
+# ----------------------------------------------- names in the Trash that are in use ----
+
+
+THINGS = {
+    "the node_modules of client-app": "Sites/client-app/node_modules",
+    "the node_modules of another-app": "Sites/another-app/node_modules",
+    "the loose files of shop/app, notes.txt with it": "Sites/shop/app",
+    "the loose files of blog/app, notes.txt with it": "Sites/blog/app",
+    "the whole of blog/app, notes.txt with it": "Sites/blog/app",
+    "the folder Assets of the blog": "Sites/blog/Assets",
+    "the folder assets of the shop": "Sites/shop/assets",
+}
+
+
+def _thing(machine: Machine, name: str) -> tuple[Path, Part | None]:
+    """The thing itself, made when the machine has none, and the part of it that goes."""
+    folder = machine.path(THINGS[name])
+    if not folder.exists():
+        folder.mkdir(parents=True)
+        for file in ("notes.txt", "todo.txt"):
+            (folder / file).write_text(f"the only {file} of {folder}")
+    loose = name.startswith("the loose files")
+    return folder, Part(covered_files=sorted(folder.iterdir())) if loose else None
+
+
+def _empty_the_trash(held: Quarantine) -> None:
+    """What Finder does. The record of a real Mac is elsewhere, so it stays."""
+    for slot in held.root.iterdir():
+        if slot.name not in SIFTS_OWN:
+            shutil.rmtree(slot)
+
+
+def _reasons_for(answer: Receipt, place: Path) -> list[str]:
+    return [why for why in answer.refused if why.startswith(f"{place} ")]
+
+
+@given(
+    parsers.parse("I emptied {name}, and then the Trash was emptied in Finder"),
+    target_fixture="first",
+)
+def emptied_and_gone(machine: Machine, held: Quarantine, name: str) -> list[Reclaimed]:
+    path, part = _thing(machine, name)
+    moved = held.reclaim(path, part=part).moved
+    assert len(moved) == (2 if part else 1)
+    _empty_the_trash(held)
+    return moved
+
+
+@given(
+    parsers.parse("an older sift moved {name}, and then the Trash was emptied in Finder"),
+    target_fixture="first",
+)
+def older_moved_and_gone(
+    machine: Machine, held: Quarantine, older: OlderQuarantine, name: str
+) -> list[OlderReclaimed]:
+    path, _ = _thing(machine, name)
+    moved = older.reclaim(path).moved
+    assert len(moved) == 1
+    _empty_the_trash(held)
+    return moved
+
+
+@given('I emptied "Library/Caches"')
+def emptied_caches(machine: Machine, held: Quarantine) -> None:
+    assert held.reclaim(machine.path("Library/Caches")).moved
+
+
+@dataclass(frozen=True)
+class Second:
+    """The thing that moved after the Trash was emptied."""
+
+    path: Path
+    before: dict[str, Any]
+    held_at: Path
+
+
+@when(parsers.re("I empty (?P<name>the (?!basket).*)"), target_fixture="second")
+def empty_the_second(machine: Machine, held: Quarantine, name: str) -> Second:
+    path, part = _thing(machine, name)
+    before = layout(path)
+    moved = held.reclaim(path, part=part).moved
+    assert len(moved) == (2 if part else 1)
+    return Second(path, before, moved[0].held_at)
+
+
+@then("it gets a new name in the Trash")
+def a_new_name(held: Quarantine, first: list[Reclaimed], second: Second) -> None:
+    names = [line.held_at.relative_to(held.root).parts[0] for line in first]
+    given = second.held_at.relative_to(held.root).parts[0]
+    assert given.lower() not in {name.lower() for name in names}
+
+
+@then("the second is back in its own place, and nothing is in the place of the first")
+def second_back_first_nowhere(second: Second, first: list[Reclaimed]) -> None:
+    assert layout(second.path) == second.before
+    assert [line.original for line in first if os.path.lexists(line.original)] == []
+
+
+@then("the answer says once that the first is gone")
+def says_once_that_it_is_gone(held: Quarantine, first: list[Reclaimed], undone: Receipt) -> None:
+    for line in first:
+        (why,) = _reasons_for(undone, line.original)
+        assert "is not in the Trash" in why
+    assert held.held() == []
+    assert held.undo() == Receipt(), "it said it again"
+
+
+@given(
+    parsers.parse(
+        "an older sift moved {name} to the same place, and a new one was made where that was"
+    ),
+    target_fixture="second",
+)
+def older_moved_the_second(
+    machine: Machine, older: OlderQuarantine, first: list[Reclaimed], name: str
+) -> Second:
+    path, _ = _thing(machine, name)
+    before = layout(path)
+    (moved,) = older.reclaim(path).moved
+    assert moved.held_at in (first[0].held_at, first[0].held_at.parent)
+    path.mkdir()
+    (path / "new.txt").write_text("made since then")
+    return Second(path, before, moved.held_at)
+
+
+@then("the second is still in the Trash, as it was moved, and nothing is in the place of the first")
+def second_still_in_the_trash(second: Second, first: list[Reclaimed], held: Quarantine) -> None:
+    assert _layout_of(second.held_at) == second.before
+    assert [line.original for line in first if os.path.lexists(line.original)] == []
+    assert (second.path / "new.txt").read_text() == "made since then"
+    assert second.path in {line.original for line in held.held()}
+
+
+@then("the answer says that something else is where the first was in the Trash")
+def says_something_else_is_there(undone: Receipt, first: list[Reclaimed], held: Quarantine) -> None:
+    for line in first:
+        (why,) = _reasons_for(undone, line.original)
+        assert f"what is at {line.held_at} does not look like the thing sift moved" in why
+    assert {line.original for line in first} <= {line.original for line in held.held()}
+
+
+@when("the new one is put aside, and I undo", target_fixture="undone")
+def new_one_put_aside(second: Second, held: Quarantine) -> Receipt:
+    second.path.rename(second.path.with_name("put aside"))
+    return held.undo()
+
+
+@when("the older sift undoes what is in its own record")
+def older_undoes(older: OlderQuarantine) -> None:
+    older.undo()
+
+
+@then("the second is in the Trash with its line, and nothing is in the place of the first")
+def second_is_left_alone(second: Second, first: list[OlderReclaimed], held: Quarantine) -> None:
+    assert _layout_of(second.held_at) == second.before
+    assert [line.original for line in first if os.path.lexists(line.original)] == []
+    assert {line.original: line.held_at for line in held.held()}[second.path] == second.held_at
+
+
+@given("somebody put another node_modules in the same place in the Trash", target_fixture="other")
+def somebody_put_another(first: list[Reclaimed]) -> dict[str, Any]:
+    (first[0].held_at / "theirs").mkdir(parents=True)
+    return layout(first[0].held_at)
+
+
+@then("that other one is still in the Trash, and nothing is in the place of the first")
+def other_one_is_still_there(first: list[Reclaimed], other: dict[str, Any]) -> None:
+    assert _layout_of(first[0].held_at) == other
+    assert not os.path.lexists(first[0].original)
+
+
+@when("that other one is gone from the Trash, and I undo", target_fixture="undone")
+def other_one_is_gone(held: Quarantine) -> Receipt:
+    _empty_the_trash(held)
+    return held.undo()
+
+
+@given("a file in Downloads whose name is as long as this disk allows", target_fixture="long_name")
+def file_with_a_long_name(machine: Machine) -> Path:
+    small_enough_to_be_loose(machine.path("Downloads"))
+    place = machine.path("Downloads") / ("n" * os.pathconf(machine.root, "PC_NAME_MAX"))
+    place.write_text("the only copy")
+    return place
+
+
+@when("I take that file by itself", target_fixture="receipt")
+def take_the_long_name(held: Quarantine, long_name: Path) -> Receipt:
+    return held.reclaim(long_name)
+
+
+@then("it never moved, and the receipt says that it has no safe place in the Trash")
+def long_name_never_moved(receipt: Receipt, long_name: Path) -> None:
+    _says_in_words(receipt, f"{long_name} has no safe place in the Trash")
+    assert long_name.read_text() == "the only copy"
+
+
+@when(
+    "I take it as one of the loose files in Downloads, and undo",
+    target_fixture="seen_in_trash",
+)
+def take_it_with_its_row(
+    client: TestClient, held: Quarantine, long_name: Path
+) -> tuple[Path, OpenPage]:
+    page = OpenPage(client, held, long_name.parent)
+    page.survey(judged=["loose files in Downloads"])
+    page.put_row_in_basket("loose files in Downloads")
+    assert page.empty().refused == []
+    held_at = _lines(held)[long_name]
+    assert held_at.read_text() == "the only copy"
+    assert page.undo().refused == []
+    return held_at, page
+
+
+@then("it was in the Trash under its whole name, and it is back")
+def long_name_is_back(seen_in_trash: tuple[Path, OpenPage], long_name: Path) -> None:
+    held_at, page = seen_in_trash
+    assert held_at.name == long_name.name
+    assert layout(page.root) == page.before
+
+
+# --------------------------------------------------------------------------- undo ----
+
+
+@dataclass
+class SinceThen:
+    """The old node_modules, and what was made in its place."""
+
+    place: Path
+    old: dict[str, Any]
+    held_at: Path
+    made: dict[str, Any] = field(default_factory=dict)
+    empty_folder_stays: bool = False
+
+
+@given(
+    'I emptied "Library/Caches", and after that "Sites/client-app/node_modules"',
+    target_fixture="since_then",
+)
+def emptied_both(machine: Machine, request: pytest.FixtureRequest) -> SinceThen:
+    # A Trash like the real one, with the record elsewhere, or a Trash that nobody may
+    # look into would hide the record too.
+    machine.path(".Trash").mkdir()
+    held: Quarantine = request.getfixturevalue("held")
+    place = machine.path("Sites/client-app/node_modules")
+    old = layout(place)
+    assert held.reclaim(machine.path("Library/Caches")).moved
+    (moved,) = held.reclaim(place).moved
+    return SinceThen(place, old, moved.held_at)
+
+
+@given("since then nothing")
+def since_then_nothing() -> None:
+    """Named, because the table starts with it."""
+
+
+@given("since then an empty node_modules folder was made")
+def an_empty_one(since_then: SinceThen) -> None:
+    since_then.place.mkdir()
+
+
+@given("since then an empty one was made, and the old one was locked")
+def an_empty_one_and_a_lock(since_then: SinceThen) -> Iterator[None]:
+    since_then.place.mkdir()
+    since_then.empty_folder_stays = True
+    run("chflags", "uchg", since_then.held_at)
+    yield
+    run("chflags", "nouchg", since_then.held_at)
+
+
+@given("since then npm install made a new node_modules")
+def a_new_one(since_then: SinceThen) -> None:
+    (since_then.place / "react").mkdir(parents=True)
+    (since_then.place / "react/index.js").write_text("the new one")
+    since_then.made = layout(since_then.place)
+
+
+@given("since then a file called node_modules was made")
+def a_file_there(since_then: SinceThen) -> None:
+    since_then.place.write_text("a file")
+    since_then.made = layout(since_then.place)
+
+
+@given("since then a link to nowhere called node_modules was made")
+def a_link_to_nowhere_there(since_then: SinceThen) -> None:
+    since_then.place.symlink_to("nowhere")
+    since_then.made = layout(since_then.place)
+
+
+@given(parsers.parse("since then nobody may {do_what}"))
+def nobody_may(machine: Machine, do_what: str) -> Iterator[None]:
+    folder, mode = {
+        "look into client-app": (machine.path("Sites/client-app"), 0o000),
+        "change client-app": (machine.path("Sites/client-app"), 0o555),
+        "look into the Trash": (machine.path(".Trash"), 0o000),
+    }[do_what]
+    folder.chmod(mode)
+    yield
+    folder.chmod(0o755)
+
+
+@given("since then node_modules was deleted from the Trash in Finder")
+def deleted_from_the_trash(since_then: SinceThen) -> None:
+    shutil.rmtree(since_then.held_at)
+
+
+@given("since then the same, and npm install made a new one")
+def deleted_and_a_new_one(since_then: SinceThen) -> None:
+    deleted_from_the_trash(since_then)
+    a_new_one(since_then)
+
+
+def _layout_of(place: Path) -> dict[str, Any] | None:
+    return layout(place) if os.path.lexists(place) else None
+
+
+@pytest.fixture
+def open_again(undone: Receipt, machine: Machine) -> None:
+    """After undo has seen it closed, what is in there has to be seen all the same."""
+    for folder in ("Sites/client-app", ".Trash"):
+        machine.path(folder).chmod(0o755)
+
+
+@then(parsers.parse("the old node_modules is {where}, and its line is {line}"))
+def old_one_is(
+    since_then: SinceThen, held: Quarantine, open_again: None, where: str, line: str
+) -> None:
+    it = since_then
+    assert (_layout_of(it.place) == it.old) == (where == "back")
+    assert _layout_of(it.held_at) == (it.old if where == "still in the Trash" else None)
+    assert (it.place in _lines(held)) == (line == "kept")
+
+
+@then("nothing that was made there since then is lost, except an empty folder that made room")
+def nothing_made_since_is_lost(since_then: SinceThen) -> None:
+    if since_then.made:
+        assert layout(since_then.place) == since_then.made
+    if since_then.empty_folder_stays:
+        # It is made again, so only its place and what is in it can be the same.
+        assert list(since_then.place.iterdir()) == []
+
+
+WORDS = {
+    "that something is in its place": "stayed in the Trash, because something is in its place.",
+    "that sift cannot tell what is in its place": (
+        "stayed in the Trash, because sift cannot tell what is in its place."
+    ),
+    "that it could not be moved back": "stayed in the Trash, because it could not be moved back: ",
+    "that sift cannot look into the Trash": (
+        "was not put back, because sift cannot look into the Trash at "
+    ),
+    "once, that it is no longer in the Trash": (
+        "is not in the Trash, and nothing is in its old place, "
+    ),
+    "once, that it is gone and a new one is in place": (
+        "is not in the Trash, and something is in its old place, "
+    ),
+}
+
+
+@then(parsers.re(f"the answer says (?P<what_i_read>that it is back|{'|'.join(WORDS)})"))
+def the_answer_says(
+    since_then: SinceThen, undone: Receipt, held: Quarantine, what_i_read: str
+) -> None:
+    if what_i_read == "that it is back":
+        assert since_then.place in [line.original for line in undone.moved]
+        assert undone.refused == []
+        return
+    (why,) = _reasons_for(undone, since_then.place)
+    assert why.startswith(f"{since_then.place} {WORDS[what_i_read]}")
+    assert since_then.place not in [line.original for line in undone.moved]
+    if what_i_read.startswith("once"):
+        assert held.undo() == Receipt(), "it said it again"
+
+
+@then(parsers.re('"Library/Caches" is (?P<caches>back|still in the Trash)'))
+def caches_are(
+    machine: Machine, undone: Receipt, held: Quarantine, contents_before: Any, caches: str
+) -> None:
+    place = machine.path("Library/Caches")
+    back = caches == "back"
+    assert (place / "com.apple.Safari/cache.db").exists() == back
+    assert (place in _lines(held)) != back
+    assert (place in [line.original for line in undone.moved]) == back
+
+
+@given(
+    parsers.re('(?P<a_sift>this sift|an older sift) moved "(?P<thing>[^"]*)" to the Trash'),
+    target_fixture="moved_away",
+)
+def a_sift_moved(
+    machine: Machine, held: Quarantine, older: OlderQuarantine, a_sift: str, thing: str
+) -> SinceThen:
+    place = machine.path(thing)
+    old = layout(place)
+    which: Any = {"this sift": held, "an older sift": older}[a_sift]
+    (moved,) = which.reclaim(place).moved
+    return SinceThen(place, old, moved.held_at)
+
+
+@given(
+    parsers.parse('after that "{above}" was put aside, with a link to another folder in its place'),
+    target_fixture="another_folder",
+)
+def folder_above_became_a_link(machine: Machine, moved_away: SinceThen, above: str) -> Path:
+    another = machine.path("Archive/another")
+    inside = moved_away.place.parent.relative_to(machine.path(above))
+    (another / inside).mkdir(parents=True)
+    machine.path(above).rename(machine.path("put aside"))
+    machine.path(above).symlink_to(another)
+    return another / inside
+
+
+@then("nothing is in that other folder")
+def nothing_in_the_other_folder(another_folder: Path) -> None:
+    assert list(another_folder.iterdir()) == []
+
+
+@then("the thing is still in the Trash with its line, and the answer says why")
+def thing_is_still_in_the_trash(moved_away: SinceThen, held: Quarantine, undone: Receipt) -> None:
+    assert layout(moved_away.held_at) == moved_away.old
+    assert _lines(held) == {moved_away.place: moved_away.held_at}
+    (why,) = _reasons_for(undone, moved_away.place)
+    assert "stayed in the Trash" in why and str(moved_away.place.parent) in why
+
+
+@when(
+    parsers.parse('the link is gone, "{above}" is back in its place, and I undo'),
+    target_fixture="undone",
+)
+def folder_above_is_back(machine: Machine, held: Quarantine, above: str) -> Receipt:
+    machine.path(above).rename(machine.path("the link"))
+    machine.path("put aside").rename(machine.path(above))
+    return held.undo()
+
+
+@then("the thing is back where it was")
+def thing_is_back(moved_away: SinceThen, held: Quarantine, undone: Receipt) -> None:
+    assert undone.refused == []
+    assert layout(moved_away.place) == moved_away.old
+    assert held.held() == []
+
+
+# ------------------------------------------------------- a record that lags behind ----
+
+
+@pytest.fixture
+def record_disk(tmp_path_factory: pytest.TempPathFactory, empty_disk: Path) -> Iterator[Path]:
+    disk = tmp_path_factory.mktemp("small") / "disk"
+    with _mounted(empty_disk, disk):
+        yield disk
+
+
+def _fill(disk: Path, leaving: int) -> None:
+    """Use up all room on *disk* but about this much."""
+    filler = disk / "everything else"
+    with open(filler, "wb", buffering=0) as file, suppress(OSError):
+        while file.write(b"x" * KB):
+            pass
+    os.truncate(filler, filler.stat().st_size - leaving)
+
+
+@given(
+    "the record is on a small disk, with room for one more record of 400 files, and not for two",
+    target_fixture="held",
+)
+def room_for_one_more_record(machine: Machine, record_disk: Path) -> Quarantine:
+    held = Quarantine(machine.path("Trash of its own"), record=record_disk / "record.json")
+    _fill(record_disk, leaving=ROOM)
+    return held
+
+
+ROOM = 320 * KB
+"""More than a record of 400 files takes, and less than two. The step that empties checks it."""
+
+
+@given("a row of 400 files, one of them locked", target_fixture="row_of_400")
+def row_with_a_locked_file(machine: Machine) -> Iterator[Path]:
+    only_on_a_mac("only macOS can lock a file in Finder")
+    folder = machine.path("Reports")
+    folder.mkdir()
+    for number in range(400):
+        (folder / f"report-{number:03d}.txt").write_text(f"the only copy of {number}")
+    locked = folder / "report-200.txt"
+    run("chflags", "uchg", locked)
+    yield locked
+    run("chflags", "nouchg", locked)
+
+
+@when(
+    'I empty that row, and with it "client-app" and the "node_modules" in it',
+    target_fixture="before",
+)
+def empty_that_row(machine: Machine, held: Quarantine, row_of_400: Path) -> dict[str, Any]:
+    project = machine.path("Sites/client-app")
+    before = {**layout(row_of_400.parent), **layout(project)}
+    part = Part(covered_files=sorted(row_of_400.parent.iterdir()))
+    receipt = held.reclaim_all(
+        [
+            Wanted(path=row_of_400.parent, part=part),
+            Wanted(path=project),
+            Wanted(path=project / "node_modules"),
+        ]
+    )
+    assert len(receipt.moved) == 400
+    stayed = [f"{row_of_400} is locked", f"{project / 'node_modules'} is not there"]
+    assert [any(why.startswith(it) for it in stayed) for why in receipt.refused] == [True, True]
+    assert held.record_path.stat().st_size < ROOM < 2 * held.record_path.stat().st_size
+    return before
+
+
+@then("the record still names the locked file, because it could not be written again")
+def record_still_names_it(held: Quarantine, row_of_400: Path) -> None:
+    assert len(held.held()) == 402
+    assert row_of_400 in _lines(held)
+
+
+@then("everything is in its own place, and the answer says what never left by itself")
+def everything_in_its_place(
+    machine: Machine, row_of_400: Path, before: dict[str, Any], undone: Receipt
+) -> None:
+    project = machine.path("Sites/client-app")
+    assert {**layout(row_of_400.parent), **layout(project)} == before
+    assert undone.refused == []
+    assert len(undone.moved) == 400
+    assert set(undone.already_back) == {row_of_400, project / "node_modules"}
+
+
+@given(
+    'the record is on a small disk, and I emptied "Library/Caches"',
+    target_fixture="held",
+)
+def caches_with_a_record_elsewhere(machine: Machine, record_disk: Path) -> Quarantine:
+    held = Quarantine(machine.path("Trash of its own"), record=record_disk / "record.json")
+    assert held.reclaim(machine.path("Library/Caches")).moved
+    return held
+
+
+@given("after that the disk is full")
+def disk_is_full(record_disk: Path) -> None:
+    _fill(record_disk, leaving=0)
+
+
+@when(
+    'there is room again, I empty "Library/Caches" again, and a new one is made in its place',
+    target_fixture="since_then",
+)
+def room_again(machine: Machine, held: Quarantine, record_disk: Path) -> SinceThen:
+    place = machine.path("Library/Caches")
+    assert place in _lines(held), "the record was written, so this would prove nothing"
+    os.truncate(record_disk / "everything else", 0)
+    old = layout(place)
+    (moved,) = held.reclaim(place).moved
+    (place / "new").mkdir(parents=True)
+    return SinceThen(place, old, moved.held_at, made=layout(place))
+
+
+@then(
+    'the answer says only that "Library/Caches" stayed in the Trash, '
+    "because something is in its place"
+)
+def says_only_that_it_stayed(since_then: SinceThen, undone: Receipt) -> None:
+    (why,) = undone.refused
+    assert why.startswith(f"{since_then.place} {WORDS['that something is in its place']}")
+    assert undone.moved == [] and undone.already_back == []
+
+
+@then("it is still in the Trash with its line, and so is its place")
+def still_with_its_line(since_then: SinceThen, held: Quarantine) -> None:
+    assert layout(since_then.held_at) == since_then.old
+    assert layout(since_then.place) == since_then.made
+    assert _lines(held) == {since_then.place: since_then.held_at}
+
+
+@given(
+    "a folder with 5,000 files, and sift's own record in the survey",
+    target_fixture="held",
+)
+def folder_and_record(machine: Machine, tmp_path_factory: pytest.TempPathFactory) -> Quarantine:
+    ours = machine.path(".sift")
+    for folder, count in (("Big", 5000), ("Small", 150)):
+        machine.path(folder).mkdir()
+        for number in range(count):
+            (machine.path(folder) / f"{number:04d}.txt").write_text("the only copy")
+    held = Quarantine(machine.path(".Trash"), record=ours / "record.json")
+    assert held.reclaim(machine.path("Library/Caches")).moved
+    return held
+
+
+@when("I take both, while another sift empties one thing after the other", target_fixture="receipt")
+def take_both_meanwhile(machine: Machine, held: Quarantine) -> Receipt:
+    other = Quarantine(held.root, record=held.record_path)
+    small = sorted(machine.path("Small").iterdir())
+
+    def one_after_the_other() -> None:
+        for thing in small:
+            assert other.reclaim(thing).moved
+
+    busy = Thread(target=one_after_the_other)
+    busy.start()
+    both = [Wanted(path=machine.path("Big")), Wanted(path=held.record_path)]
+    receipt = held.reclaim_all(both)
+    assert busy.is_alive(), "the other sift was done before this one, so it proves nothing"
+    busy.join()
+    return receipt
+
+
+@then("the record never moved, and the receipt says that it holds sift's own record")
+def record_never_moved(held: Quarantine, receipt: Receipt) -> None:
+    assert [why for why in receipt.refused if "holds sift's own record" in why] == [
+        f"{held.record_path} holds sift's own record, so it stayed where it is."
+    ]
+    assert held.record_path not in [line.original for line in receipt.moved]
+
+
+@then("the folder and all the other things are in the Trash, each with its line")
+def all_the_others_are_held(machine: Machine, held: Quarantine) -> None:
+    lines = _lines(held)
+    assert set(lines) == {
+        machine.path("Library/Caches"),
+        machine.path("Big"),
+        *(machine.path("Small") / f"{number:04d}.txt" for number in range(150)),
+    }
+    assert all(held_at.exists() for held_at in lines.values())
+
+
+@pytest.fixture
+def project_before(machine: Machine) -> dict[str, Any]:
+    return layout(machine.path("Sites/client-app"))
+
+
+@given(
+    parsers.re('I emptied "(?P<inner>[^"]*node_modules)"(?P<and_then>, and Finder put it back|)'),
+    target_fixture="inner",
+)
+def emptied_inner(
+    machine: Machine, held: Quarantine, project_before: dict[str, Any], inner: str, and_then: str
+) -> Reclaimed:
+    (moved,) = held.reclaim(machine.path(inner)).moved
+    if and_then:
+        moved.held_at.rename(moved.original)
+    return moved
+
+
+@given('after that I emptied all of "client-app"', target_fixture="second")
+def emptied_outer(machine: Machine, held: Quarantine, project_before: dict[str, Any]) -> Second:
+    project = machine.path("Sites/client-app")
+    (moved,) = held.reclaim(project).moved
+    return Second(project, project_before, moved.held_at)
+
+
+@given('somebody made a new "client-app" in its place', target_fixture="made")
+def a_new_client_app(second: Second) -> dict[str, Any]:
+    second.path.mkdir()
+    (second.path / "new.txt").write_text("made since then")
+    return layout(second.path)
+
+
+@then("the new one is as it was made, and all that was taken is in the Trash with its line")
+def new_one_is_as_made(
+    second: Second, inner: Reclaimed, held: Quarantine, made: dict[str, Any]
+) -> None:
+    assert layout(second.path) == made
+    assert _lines(held) == {second.path: second.held_at, inner.original: inner.held_at}
+    in_the_trash = (inner.held_at / "react", second.held_at / "node_modules/react")
+    assert [place.exists() for place in in_the_trash].count(True) == 1
+
+
+@then('the answer says that "node_modules" waits for "client-app"')
+def says_that_it_waits(second: Second, inner: Reclaimed, undone: Receipt) -> None:
+    (why,) = _reasons_for(undone, inner.original)
+    assert f"was not put back, because {second.path} is not back yet" in why
+
+
+@then('the old "client-app" is back with its "node_modules" in it')
+def old_one_is_back(second: Second, held: Quarantine, undone: Receipt) -> None:
+    assert undone.refused == []
+    assert layout(second.path) == second.before
+    assert held.held() == []
+
+
+@given(
+    "a USB stick with an empty file, and a Trash of its own on it",
+    target_fixture="held",
+)
+def stick_with_an_empty_file(machine: Machine) -> Iterator[Quarantine]:
+    # exFAT is what most sticks have, and it has no number of its own for an empty file.
+    stick = machine.path("USB stick")
+    with _mounted(_disk_image(machine.root / "exfat.dmg", "ExFAT"), stick):
+        (stick / "empty.txt").touch()
+        # The record stays off the stick, because there macOS puts a file of its own beside
+        # each file it writes.
+        yield Quarantine(stick / "Trash", record=machine.path(".sift") / "record.json")
+
+
+@when("I take that file from the stick, and undo", target_fixture="undone")
+def take_from_the_stick(machine: Machine, held: Quarantine) -> Receipt:
+    place = machine.path("USB stick/empty.txt")
+    was = place.lstat().st_ino
+    (moved,) = held.reclaim(place).moved
+    assert moved.held_at.lstat().st_ino != was, "it kept its number, so this proves nothing"
+    return held.undo()
+
+
+@then("it is back, and quarantine is empty")
+def empty_file_is_back(machine: Machine, held: Quarantine, undone: Receipt) -> None:
+    assert undone.refused == []
+    assert machine.path("USB stick/empty.txt").exists()
+    quarantine_is_empty(held)
+
+
+@given(
+    "I emptied a file that has a second name, and the second name was put in its old place",
+    target_fixture="twice",
+)
+def emptied_a_file_with_two_names(machine: Machine, held: Quarantine) -> list[Reclaimed]:
+    place, second_name = machine.path("Downloads/letter.txt"), machine.path("Downloads/copy.txt")
+    place.write_text("the only copy")
+    os.link(place, second_name)
+    moved = held.reclaim(place).moved
+    second_name.rename(place)
+    return moved
+
+
+@given("I emptied that too, so one file is in the Trash twice")
+def emptied_that_too(held: Quarantine, twice: list[Reclaimed]) -> None:
+    twice += held.reclaim(twice[0].original).moved
+    assert len({line.held_at for line in twice}) == 2
+    assert len({line.held_at.lstat().st_ino for line in twice}) == 1
+
+
+@then("one of them is in the old place")
+def one_is_back(twice: list[Reclaimed], undone: Receipt) -> None:
+    assert twice[0].original.read_text() == "the only copy"
+    assert [line.held_at for line in undone.moved] == [twice[1].held_at]
+
+
+@then("the other is still in the Trash with its line, because something is in its place")
+def the_other_keeps_its_line(twice: list[Reclaimed], held: Quarantine, undone: Receipt) -> None:
+    assert twice[0].held_at.exists()
+    assert _lines(held) == {twice[0].original: twice[0].held_at}
+    (why,) = undone.refused
+    assert why == f"{twice[0].original} {WORDS['that something is in its place']}"
+
+
+@dataclass(frozen=True)
+class Stick:
+    place: Path
+    image: Path
+
+    def plug_in(self) -> None:
+        run("hdiutil", "attach", self.image, "-nobrowse", "-mountpoint", self.place)
+
+    def pull_out(self) -> None:
+        run("hdiutil", "detach", "-force", self.place)
+
+
+@given("I emptied a photo on a USB stick that has a Trash of its own", target_fixture="held")
+def photo_on_a_stick(machine: Machine, stick: Stick) -> Quarantine:
+    (stick.place / "beach.jpg").write_text("the only copy")
+    held = Quarantine(stick.place / "Trash", record=machine.path(".sift") / "record.json")
+    assert held.reclaim(stick.place / "beach.jpg").moved
+    return held
+
+
+@pytest.fixture
+def stick(machine: Machine, empty_disk: Path) -> Iterator[Stick]:
+    stick = Stick(machine.path("USB stick"), machine.path("stick.dmg"))
+    shutil.copyfile(empty_disk, stick.image)
+    stick.plug_in()
+    yield stick
+    if stick.place.is_mount():
+        stick.pull_out()
+
+
+@when("the stick is out, and I undo", target_fixture="undone")
+def stick_is_out(stick: Stick, held: Quarantine) -> Receipt:
+    stick.pull_out()
+    assert not held.root.exists()
+    return held.undo()
+
+
+@then("the photo still has its line, and the answer says that sift cannot look into the Trash")
+def photo_keeps_its_line(stick: Stick, held: Quarantine, undone: Receipt) -> None:
+    photo = stick.place / "beach.jpg"
+    (why,) = undone.refused
+    assert why.startswith(f"{photo} {WORDS['that sift cannot look into the Trash']}")
+    assert set(_lines(held)) == {photo}
+
+
+@when("the stick is in again, and I undo", target_fixture="undone")
+def stick_is_in_again(stick: Stick, held: Quarantine) -> Receipt:
+    stick.plug_in()
+    return held.undo()
+
+
+@then("the photo is back on the stick")
+def photo_is_back(stick: Stick, held: Quarantine, undone: Receipt) -> None:
+    assert undone.refused == []
+    assert (stick.place / "beach.jpg").read_text() == "the only copy"
+    assert held.held() == []

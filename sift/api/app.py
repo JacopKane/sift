@@ -293,6 +293,7 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
         receipt = held.undo()
         return {
             "restored": [str(entry.original) for entry in receipt.moved],
+            "already_back": [str(path) for path in receipt.already_back],
             "refused": receipt.refused,
         }
 

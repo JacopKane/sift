@@ -254,3 +254,166 @@ Feature: Reclaiming space, reversibly
     Then "Library/Caches" is back where it was
     And "Sites/old-project/target" is gone from where it was
     And both answers say that the record could not be read, and it is as the damage left it
+
+  Scenario Outline: A name in the Trash is never used twice while the record still needs it
+    Given I emptied <the first>, and then the Trash was emptied in Finder
+    When I empty <the second>
+    Then it gets a new name in the Trash
+    When I undo
+    Then the second is back in its own place, and nothing is in the place of the first
+    And the answer says once that the first is gone
+
+    Examples:
+      | the first                                      | the second                                     |
+      | the node_modules of client-app                 | the node_modules of another-app                |
+      | the loose files of shop/app, notes.txt with it | the loose files of blog/app, notes.txt with it |
+      | the folder Assets of the blog                  | the folder assets of the shop                  |
+
+  Scenario Outline: Undo never overwrites, never nests and never forgets
+    Given I emptied "Library/Caches", and after that "Sites/client-app/node_modules"
+    And since then <what happened>
+    When I undo
+    Then the old node_modules is <where>, and its line is <line>
+    And nothing that was made there since then is lost, except an empty folder that made room
+    And the answer says <what I read>
+    And "Library/Caches" is <caches>
+
+    Examples:
+      | what happened                                     | where              | line | what I read                                      | caches             |
+      | nothing                                           | back               | gone | that it is back                                  | back               |
+      | an empty node_modules folder was made             | back               | gone | that it is back                                  | back               |
+      | npm install made a new node_modules               | still in the Trash | kept | that something is in its place                   | back               |
+      | a file called node_modules was made               | still in the Trash | kept | that something is in its place                   | back               |
+      | a link to nowhere called node_modules was made    | still in the Trash | kept | that something is in its place                   | back               |
+      | nobody may look into client-app                   | still in the Trash | kept | that sift cannot tell what is in its place       | back               |
+      | nobody may change client-app                      | still in the Trash | kept | that it could not be moved back                  | back               |
+      | an empty one was made, and the old one was locked | still in the Trash | kept | that it could not be moved back                  | back               |
+      | nobody may look into the Trash                    | still in the Trash | kept | that sift cannot look into the Trash             | still in the Trash |
+      | node_modules was deleted from the Trash in Finder | gone               | gone | once, that it is no longer in the Trash          | back               |
+      | the same, and npm install made a new one          | gone               | gone | once, that it is gone and a new one is in place  | back               |
+
+  Scenario: A thing whose name is too long for the Trash stays, and still goes with its row
+    Given a file in Downloads whose name is as long as this disk allows
+    When I take that file by itself
+    Then it never moved, and the receipt says that it has no safe place in the Trash
+    When I take it as one of the loose files in Downloads, and undo
+    Then it was in the Trash under its whole name, and it is back
+
+  Scenario Outline: Undo does not follow a folder that leads somewhere else by now
+    Given <a sift> moved "<a thing>" to the Trash
+    And after that "<a folder above it>" was put aside, with a link to another folder in its place
+    When I undo
+    Then nothing is in that other folder
+    And the thing is still in the Trash with its line, and the answer says why
+    When the link is gone, "<a folder above it>" is back in its place, and I undo
+    Then the thing is back where it was
+
+    Examples:
+      | a sift        | a thing                       | a folder above it |
+      | this sift     | Sites/client-app/node_modules | Sites/client-app  |
+      | this sift     | Sites/client-app/node_modules | Sites             |
+      | this sift     | shortcut-to-app/node_modules  | shortcut-to-app   |
+      | an older sift | Sites/client-app/node_modules | Sites/client-app  |
+
+  Scenario Outline: A place in the Trash that an older sift used again is not mixed up
+    Given I emptied <the first>, and then the Trash was emptied in Finder
+    And an older sift moved <the second> to the same place, and a new one was made where that was
+    When I undo
+    Then the second is still in the Trash, as it was moved, and nothing is in the place of the first
+    And the answer says that something else is where the first was in the Trash
+    When the new one is put aside, and I undo
+    Then the second is back in its own place, and nothing is in the place of the first
+    And the answer says once that the first is gone
+
+    Examples:
+      | the first                                      | the second                                     |
+      | the node_modules of client-app                 | the node_modules of another-app                |
+      | the loose files of shop/app, notes.txt with it | the whole of blog/app, notes.txt with it       |
+
+  Scenario: A place in the Trash that an older sift used twice is not mixed up
+    Given an older sift moved the node_modules of client-app, and then the Trash was emptied in Finder
+    And I emptied "Library/Caches"
+    And an older sift moved the node_modules of another-app to the same place, and a new one was made where that was
+    When I undo
+    Then the second is still in the Trash, as it was moved, and nothing is in the place of the first
+    And the answer says that something else is where the first was in the Trash
+    When the new one is put aside, and I undo
+    Then the second is back in its own place, and nothing is in the place of the first
+    And the answer says once that the first is gone
+
+  Scenario: An older sift that still runs cannot take what this sift moved
+    Given I emptied "Library/Caches"
+    And an older sift moved the node_modules of client-app, and then the Trash was emptied in Finder
+    When I empty the node_modules of another-app
+    Then it gets a new name in the Trash
+    When the older sift undoes what is in its own record
+    Then the second is in the Trash with its line, and nothing is in the place of the first
+
+  Scenario: What somebody else put in the place of a thing in the Trash stays there
+    Given I emptied the node_modules of client-app, and then the Trash was emptied in Finder
+    And somebody put another node_modules in the same place in the Trash
+    When I undo
+    Then that other one is still in the Trash, and nothing is in the place of the first
+    And the answer says that something else is where the first was in the Trash
+    When that other one is gone from the Trash, and I undo
+    Then the answer says once that the first is gone
+
+  Scenario: A thing that did not move is never called gone, also when the record could not say so
+    Given the record is on a small disk, with room for one more record of 400 files, and not for two
+    And a row of 400 files, one of them locked
+    When I empty that row, and with it "client-app" and the "node_modules" in it
+    Then the record still names the locked file, because it could not be written again
+    When I undo
+    Then everything is in its own place, and the answer says what never left by itself
+    And quarantine is empty
+
+  Scenario: When the record cannot be written after an undo, nothing is lost
+    Given the record is on a small disk, and I emptied "Library/Caches"
+    And after that the disk is full
+    When I undo
+    Then "Library/Caches" is back where it was
+    When there is room again, I empty "Library/Caches" again, and a new one is made in its place
+    And I undo
+    Then the answer says only that "Library/Caches" stayed in the Trash, because something is in its place
+    And it is still in the Trash with its line, and so is its place
+
+  Scenario: Sift's own record cannot be taken while another sift replaces it
+    Given a folder with 5,000 files, and sift's own record in the survey
+    When I take both, while another sift empties one thing after the other
+    Then the record never moved, and the receipt says that it holds sift's own record
+    And the folder and all the other things are in the Trash, each with its line
+
+  Scenario Outline: What was taken out of a folder waits while that folder is in the Trash
+    Given I emptied "<node_modules>"<and then>
+    And after that I emptied all of "client-app"
+    And somebody made a new "client-app" in its place
+    When I undo
+    Then the new one is as it was made, and all that was taken is in the Trash with its line
+    And the answer says that "node_modules" waits for "client-app"
+    When the new one is put aside, and I undo
+    Then the old "client-app" is back with its "node_modules" in it
+
+    Examples:
+      | node_modules                  | and then                  |
+      | Sites/client-app/node_modules |                           |
+      | shortcut-to-app/node_modules  |                           |
+      | Sites/client-app/node_modules | , and Finder put it back  |
+
+  Scenario: A line goes only when its own thing has left the Trash
+    Given I emptied a file that has a second name, and the second name was put in its old place
+    And I emptied that too, so one file is in the Trash twice
+    When I undo
+    Then one of them is in the old place
+    And the other is still in the Trash with its line, because something is in its place
+
+  Scenario: A Trash on a disk that is not there has not been emptied
+    Given I emptied a photo on a USB stick that has a Trash of its own
+    When the stick is out, and I undo
+    Then the photo still has its line, and the answer says that sift cannot look into the Trash
+    When the stick is in again, and I undo
+    Then the photo is back on the stick
+
+  Scenario: An empty file that gets another number when it moves comes back too
+    Given a USB stick with an empty file, and a Trash of its own on it
+    When I take that file from the stick, and undo
+    Then it is back, and quarantine is empty
