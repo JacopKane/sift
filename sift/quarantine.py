@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import stat
+import time
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from contextlib import contextmanager, suppress
@@ -26,6 +27,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
 from itertools import accumulate, groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -39,7 +41,8 @@ RECORD = "record.json"
 OLDER_RECORD = "manifest.json"
 """What sift wrote until now. Only read, because an older sift can still be writing it."""
 
-LOCK = "record.lock"
+OLDER_NUMBERS = 10_000
+"""An older sift numbers what it puts in the bin from 0 up to this."""
 
 OURS = Path.home() / ".sift"
 """Where the record lives when the bin is not ours to put files in."""
@@ -89,6 +92,9 @@ class Reclaimed(BaseModel):
     parent_led_to: Path | None = None
     """The folder it came out of, with every link followed. An older sift did not write
     this down."""
+
+    parent_mode: int | None = None
+    """Who may look into that folder, for when undo has to make it again."""
 
 
 class Part(BaseModel):
@@ -196,6 +202,10 @@ class _Record(NamedTuple):
     complaints: list[str]
     """What the person should know when a record could not be read."""
 
+    first_number: int = 0
+    """Where to start numbering what goes into the bin, to miss the names of a record that
+    we cannot read."""
+
 
 class _Fate(Enum):
     """What undo found out about one line. Only a kept line stays in the record."""
@@ -221,7 +231,8 @@ class _Newer:
     things: set[tuple[Path, int | None]] = field(default_factory=set)
 
     not_back: dict[Path, Path] = field(default_factory=dict)
-    """The real place of each thing that is not back, and the same place as its line has it."""
+    """The real place of each thing that is not back, in one spelling for upper and lower
+    case, and that place as its line has it."""
 
 
 class _CannotReadRecord(Exception):
@@ -249,7 +260,6 @@ class Quarantine:
         self.record_path = record or root / RECORD
         self.record_path.parent.mkdir(parents=True, exist_ok=True)
         self.older_record_path = self.record_path.with_name(OLDER_RECORD)
-        self.lock_path = self.record_path.with_name(LOCK)
 
     @classmethod
     def native(cls) -> Quarantine:
@@ -361,8 +371,8 @@ class Quarantine:
         self, ready: Sequence[_Ready]
     ) -> tuple[list[Reclaimed], list[_Stayed], list[str]]:
         """One emptying, with the lock held. Every line is written once, then things move."""
-        lines, places, complaints = self._read()
-        slots = self._slots_for(ready, self._names_of(places))
+        lines, places, complaints, first_number = self._read()
+        slots = self._slots_for(ready, self._names_of(places), first_number)
         placed = [(item, slot) for item in ready if (slot := slots[item.wanted.path])]
         stayed = [_all_of(path, _no_safe_place) for path, slot in slots.items() if slot is None]
         if not placed:
@@ -383,6 +393,7 @@ class Quarantine:
                 emptying=emptying,
                 inode=_inode_at(item.thing),
                 parent_led_to=led_to[item.thing.parent],
+                parent_mode=_mode_of(item.thing.parent),
             )
             for item, slot in placed
         ]
@@ -438,11 +449,11 @@ class Quarantine:
         except _CannotReadRecord:
             why = f"sift's record at {self.record_path} could not be read"
         except _CannotWriteRecord:
-            why = f"sift cannot write beside its record at {self.record_path}"
+            why = f"sift cannot lock the folder of its record at {self.record_path}"
         return Receipt(refused=[f"Nothing was put back, because {why}."])
 
     def _put_everything_back(self) -> Receipt:
-        lines, _, complaints = self._read()
+        lines, _, complaints, _ = self._read()
         refused: list[str] = []
         gone: list[str] = []
         picked: dict[_Fate, set[tuple[str | None, Path]]] = {fate: set() for fate in _Fate}
@@ -459,7 +470,7 @@ class Quarantine:
                 (gone if outcome.fate is _Fate.GONE else refused).append(outcome.why)
             if outcome.fate is _Fate.KEPT:
                 still_held.append(entry)
-                newer.not_back[_real_place(entry)] = entry.original
+                newer.not_back[_as_one_place(_real_place(entry))] = entry.original
             elif outcome.fate is _Fate.ALREADY_BACK:
                 already_back.append(entry.original)
             elif outcome.fate is _Fate.RESTORED:
@@ -505,7 +516,8 @@ class Quarantine:
                 "not look like the thing sift moved there. sift left it alone."
             )
         # If something is in the place of that folder now, it is a different folder.
-        outer = next((up for up in _real_place(entry).parents if up in newer.not_back), None)
+        above = _as_one_place(_real_place(entry)).parents
+        outer = next((up for up in above if up in newer.not_back), None)
         if outer:
             return _kept(
                 f"{entry.original} was not put back, because {newer.not_back[outer]} is not "
@@ -528,20 +540,25 @@ class Quarantine:
     def _nobody_else(self) -> Iterator[None]:
         """Keep every other emptying and undo waiting, also those of another sift.
 
-        The file is opened anew each time, because the lock belongs to the opening and
+        The folder is opened anew each time, because the lock belongs to the opening and
         not to the process. One that stayed open would let two requests of the same
-        sift in together. It is never replaced, or two sifts could each lock their own.
+        sift in together.
+
+        It is not a file in the folder, because somebody can delete that meanwhile, and
+        the next sift would lock a new one. The folder cannot go without the record.
         """
         try:
-            lock = open(self.lock_path, "a")  # noqa: SIM115 - closed below, which unlocks
+            folder = os.open(self.record_path.parent, os.O_RDONLY)
         except OSError as failure:
             raise _CannotWriteRecord from failure
-        with lock:
+        try:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                fcntl.flock(folder, fcntl.LOCK_EX)
             except OSError as failure:
                 raise _CannotWriteRecord from failure
             yield
+        finally:
+            os.close(folder)  # Which unlocks it.
 
     def _read(self) -> _Record:
         try:
@@ -550,13 +567,14 @@ class Quarantine:
             # Broken JSON is not an OSError, and leaves undo just as blind.
             raise _CannotReadRecord from failure
         try:
-            older = _lines_in(self.older_record_path)
+            older = _lines_once_written(self.older_record_path)
         except Exception:
             complaint = (
                 f"The record of an older sift at {self.older_record_path} could not be read, "
                 "so nothing was taken over from it."
             )
-            return _Record(ours or [], _places_in(ours), [complaint])
+            # It can name any place that an older sift gives, so we give none of those.
+            return _Record(ours or [], _places_in(ours), [complaint], OLDER_NUMBERS)
         return _Record(_joined(ours, older or []), _places_in(ours) | _places_in(older), [])
 
     def _write(self, lines: Sequence[Reclaimed]) -> None:
@@ -573,12 +591,12 @@ class Quarantine:
             raise _CannotWriteRecord from failure
 
     def _places_of_the_record(self) -> set[tuple[int, int]]:
-        """The record, the older one, the lock, and every folder they are in.
+        """The record, the older one, and every folder they are in.
 
         Which thing each is, and not how it is spelled, because a disk may not tell
         .SIFT from .sift. A link to the folder counts, and so does what it leads to.
         """
-        files = (self.record_path, self.older_record_path, self.lock_path)
+        files = (self.record_path, self.older_record_path)
         spelled = {way for file in files for way in (file.absolute(), file.resolve())}
         places = {place for file in spelled for place in (file, *file.parents)}
         return {(seen.st_dev, seen.st_ino) for seen in map(seen_at, places) if seen}
@@ -597,7 +615,9 @@ class Quarantine:
             if self.root in place.parents
         }
 
-    def _slots_for(self, ready: Sequence[_Ready], named: set[str]) -> dict[Path, Path | None]:
+    def _slots_for(
+        self, ready: Sequence[_Ready], named: set[str], first: int
+    ) -> dict[Path, Path | None]:
         """A free place in the bin for each thing that was chosen, if there is one.
 
         Two directories can share a name — every node_modules does — so the slot
@@ -610,7 +630,9 @@ class Quarantine:
         # Nothing has moved yet, so the disk cannot say what this emptying gave away.
         not_given_away: dict[str, Iterator[int]] = {}
         for path in dict.fromkeys(item.wanted.path for item in ready):
-            numbers = not_given_away.setdefault(_as_one_name(path.name), iter(range(10_000)))
+            numbers = not_given_away.setdefault(
+                _as_one_name(path.name), iter(range(first, first + 10_000))
+            )
             slots[path] = next(
                 (
                     slot
@@ -672,6 +694,15 @@ def _lines_in(record: Path) -> list[Reclaimed] | None:
     return [Reclaimed.model_validate(line) for line in json.loads(record.read_text("utf-8"))]
 
 
+def _lines_once_written(older_record: Path) -> list[Reclaimed] | None:
+    """The lines of an older sift. It writes in place, so half a record can be there."""
+    for _ in range(5):
+        with suppress(Exception):
+            return _lines_in(older_record)
+        time.sleep(0.05)
+    return _lines_in(older_record)
+
+
 def _joined(ours: list[Reclaimed] | None, older: list[Reclaimed]) -> list[Reclaimed]:
     """Our lines, with those of an older sift that we do not have yet.
 
@@ -690,9 +721,11 @@ def _joined(ours: list[Reclaimed] | None, older: list[Reclaimed]) -> list[Reclai
             for line in new
             if named.get(line.held_at, "") < line.at and _is_there(line.held_at)
         ]
-    lines = [*(ours or []), *map(_with_inode_in_the_bin, new)]
-    # Oldest first, which is what undo goes by.
-    return sorted(lines, key=lambda line: line.at) if new else lines
+    # Oldest first, which is what undo goes by. Ours stay in the order they were written
+    # in, because the clock can have been set back in between.
+    written = zip(accumulate((line.at for line in ours or []), max), ours or [], strict=True)
+    taken_over = [(line.at, line) for line in map(_with_inode_in_the_bin, new)]
+    return [line for _, line in sorted([*written, *taken_over], key=itemgetter(0))]
 
 
 def _places_in(lines: list[Reclaimed] | None) -> set[Path]:
@@ -716,6 +749,17 @@ def _with_inode_in_the_bin(line: Reclaimed) -> Reclaimed:
 def _as_one_name(name: str) -> str:
     """The same for every spelling that a Mac disk takes for one name."""
     return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
+def _as_one_place(place: Path) -> Path:
+    return Path(_as_one_name(str(place)))
+
+
+def _mode_of(folder: Path) -> int | None:
+    try:
+        return stat.S_IMODE(os.stat(folder).st_mode)
+    except OSError:
+        return None
 
 
 def _is_there(place: Path) -> bool:
@@ -806,7 +850,12 @@ def _not_in_the_bin(entry: Reclaimed) -> _Outcome:
 
 
 def _restore(entry: Reclaimed) -> str | None:
-    """Put one thing back, or say why it stays in the bin."""
+    """Put one thing back, or say why it stays in the bin.
+
+    An empty folder makes room for a folder, because a rename replaces it in one step.
+    A rename refuses any other folder, and replaces a file without asking.
+    """
+    taken = f"{entry.original} stayed in the Trash, because something is in its place."
     try:
         there = seen_at(entry.original)
     except OSError:
@@ -817,17 +866,16 @@ def _restore(entry: Reclaimed) -> str | None:
     if why_not_there:
         return f"{entry.original} stayed in the Trash, because {why_not_there}"
 
-    was_empty_folder = there is not None and _removed_empty_folder(entry.original, there)
-    if there is not None and not was_empty_folder:
-        return f"{entry.original} stayed in the Trash, because something is in its place."
+    if there is not None and not stat.S_ISDIR(there.st_mode):
+        return taken
 
+    mode = 0o777 if entry.parent_mode is None else entry.parent_mode
     try:
-        entry.original.parent.mkdir(parents=True, exist_ok=True)
+        entry.original.parent.mkdir(mode=mode, parents=True, exist_ok=True)
         os.rename(entry.held_at, entry.original)
     except OSError as failure:
-        if was_empty_folder:
-            with suppress(OSError):
-                entry.original.mkdir()
+        if failure.errno in (errno.ENOTEMPTY, errno.EISDIR):
+            return taken
         return (
             f"{entry.original} stayed in the Trash, because it could not be moved back: "
             f"{failure.strerror}"
@@ -847,17 +895,6 @@ def _why_the_folder_is_another(entry: Reclaimed) -> str | None:
     if entry.parent_led_to not in (None, leads_to):
         return f"{parent} no longer leads to {entry.parent_led_to}."
     return None
-
-
-def _removed_empty_folder(place: Path, there: os.stat_result) -> bool:
-    """Make room where only an empty folder is. rmdir refuses anything else."""
-    if not stat.S_ISDIR(there.st_mode):
-        return False
-    try:
-        place.rmdir()
-    except OSError:
-        return False
-    return True
 
 
 def seen_at(place: Path) -> os.stat_result | None:

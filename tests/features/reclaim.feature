@@ -216,6 +216,12 @@ Feature: Reclaiming space, reversibly
       | empties node_modules |
       | undoes               |
 
+  Scenario: Deleting the files beside the record lets no second sift in
+    Given a sift that is emptying "Library/Caches", and is still reading the record of an older sift
+    When every file beside the record is deleted, and a second sift starts to empty node_modules
+    Then the second one waits until the first one is done
+    And both things are in the Trash, each with its line
+
   Scenario: The record of an older sift still works, also while that sift runs
     Given an older sift moved client-app's "node_modules" to the Trash
     And this sift then moved "Library/Caches"
@@ -247,6 +253,27 @@ Feature: Reclaiming space, reversibly
     And the answer to that says it too
     And the older sift's own record file is exactly as the older sift left it
 
+  Scenario Outline: A name that an older record needs is not free while that cannot be read
+    Given an older sift moved the node_modules of client-app, and then the Trash was emptied in Finder
+    And the older record is half written <until when>
+    When I empty the node_modules of another-app
+    Then it gets a new name in the Trash
+    And the receipt <says that the older record could not be read>
+    When the older record is whole again, and the older sift undoes what is in it
+    Then the second is in the Trash with its line, and nothing is in the place of the first
+
+    Examples:
+      | until when                | says that the older record could not be read |
+      | for a moment              | says nothing about the older record          |
+      | for as long as sift looks | says that the older record could not be read |
+
+  Scenario: A clock that was set back does not change the order in which things go back
+    Given I emptied "Sites/client-app/node_modules"
+    And after that the clock was set back a day, and I emptied all of "client-app"
+    And an older sift moved "Library/Caches" to the Trash
+    When I undo
+    Then the old "client-app" is back with its "node_modules" in it
+
   Scenario: When sift's own record is broken, nothing moves and nothing is written
     Given I reclaimed "Sites/old-project/target", and after that sift's record was damaged
     When I reclaim "Library/Caches"
@@ -274,7 +301,8 @@ Feature: Reclaiming space, reversibly
     And since then <what happened>
     When I undo
     Then the old node_modules is <where>, and its line is <line>
-    And nothing that was made there since then is lost, except an empty folder that made room
+    And no file or link that was made there since then is lost
+    And an empty folder that did not make room is as it was made
     And the answer says <what I read>
     And "Library/Caches" is <caches>
 
@@ -285,6 +313,7 @@ Feature: Reclaiming space, reversibly
       | npm install made a new node_modules               | still in the Trash | kept | that something is in its place                   | back               |
       | a file called node_modules was made               | still in the Trash | kept | that something is in its place                   | back               |
       | a link to nowhere called node_modules was made    | still in the Trash | kept | that something is in its place                   | back               |
+      | a file called client-app took its folder's place  | still in the Trash | kept | that it could not be moved back                  | back               |
       | nobody may look into client-app                   | still in the Trash | kept | that sift cannot tell what is in its place       | back               |
       | nobody may change client-app                      | still in the Trash | kept | that it could not be moved back                  | back               |
       | an empty one was made, and the old one was locked | still in the Trash | kept | that it could not be moved back                  | back               |
@@ -398,6 +427,22 @@ Feature: Reclaiming space, reversibly
       | Sites/client-app/node_modules |                           |
       | shortcut-to-app/node_modules  |                           |
       | Sites/client-app/node_modules | , and Finder put it back  |
+      | Sites/Client-App/node_modules |                           |
+
+  Scenario: A file does not go where an empty folder is by now
+    Given this sift moved "Documents/contract-signed.pdf" to the Trash
+    And after that a folder with a Finder tag was made in its place, with nothing in it
+    When I undo
+    Then that folder is as it was made
+    And the thing is still in the Trash with its line, because something is in its place
+    When that folder is put aside, and I undo
+    Then the thing is back where it was
+
+  Scenario: A private folder that undo has to make again is private again
+    Given a private folder "Documents/letters", and I emptied "drafts" out of it
+    And after that the private folder was deleted
+    When I undo
+    Then "drafts" is back, and still nobody else may look into "letters"
 
   Scenario: A line goes only when its own thing has left the Trash
     Given I emptied a file that has a second name, and the second name was put in its old place

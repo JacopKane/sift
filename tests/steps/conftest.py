@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import platform
 import stat
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +56,7 @@ def pytest_bdd_apply_tag(tag: str, function: Callable[..., None]) -> bool | None
     return None
 
 
-SIFTS_OWN = {"manifest.json", "record.json", "record.lock"}
+SIFTS_OWN = {"manifest.json", "record.json"}
 """What sift keeps in a bin of its own, next to the things it holds."""
 
 
@@ -350,6 +352,17 @@ def put_that_row_in_and_empty(open_page: OpenPage, row_to_take: str) -> Receipt:
 
 def run(*command: str | Path) -> None:
     subprocess.run(command, check=True, capture_output=True)
+
+
+@contextmanager
+def busy_with(held: Quarantine) -> Iterator[int]:
+    """Hold the lock on the record as a second sift does."""
+    lock = os.open(held.record_path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield lock
+    finally:
+        os.close(lock)
 
 
 def only_on_a_mac(why: str) -> None:
