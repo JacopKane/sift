@@ -11,7 +11,7 @@ what is about to happen is legible right up to the moment it does.
 from __future__ import annotations
 
 import stat
-from collections.abc import Iterable
+from collections.abc import Sequence
 from pathlib import Path
 from threading import Lock
 
@@ -26,6 +26,9 @@ class Shown(BaseModel):
     """One thing in the basket, as far as a page shows it."""
 
     path: Path
+    whole: bool
+    """All of what is there. False for a row that takes only a part of it."""
+
     size_bytes: int
     excluding: list[Path]
 
@@ -40,7 +43,12 @@ class Item(Wanted):
     @property
     def shown(self) -> Shown:
         excluding = self.part.excluding if self.part else []
-        return Shown(path=self.path, size_bytes=self.size_bytes, excluding=excluding)
+        return Shown(
+            path=self.path,
+            whole=self.part is None,
+            size_bytes=self.size_bytes,
+            excluding=excluding,
+        )
 
 
 class Basket:
@@ -65,13 +73,17 @@ class Basket:
         self._items.pop(path, None)
 
     def clear(self) -> None:
-        self._items.clear()
+        """Take everything out. An emptying that has begun comes first, because it still
+        moves what it holds."""
+        with self._emptying:
+            self._items.clear()
 
-    def empty_into(self, quarantine: Quarantine, shown: Iterable[Shown]) -> Receipt:
+    def empty_into(self, quarantine: Quarantine, shown: Sequence[Shown]) -> Receipt:
         """Move everything in the basket aside, and forget it.
 
         Raises NotShown and moves nothing when the basket holds something that is not in
-        *shown*. What is shown but no longer held is fine. Another tab has emptied it.
+        *shown*, or when *shown* names one path twice. What is shown but no longer held
+        is fine. Another tab has emptied it.
 
         One item failing must not strand the rest. A basket of sixty screenshots
         that stops at the eleventh because one had already been moved leaves the
@@ -83,7 +95,9 @@ class Basket:
         with self._emptying:
             items = self.items
             # Compared in here, because another tab can add something while this one waits.
-            if any(by_path.get(item.path) != item.shown for item in items):
+            if len(by_path) < len(shown) or any(
+                by_path.get(item.path) != item.shown for item in items
+            ):
                 raise NotShown
             receipt = quarantine.reclaim_all(items)
             # Only these. What another tab picked meanwhile was not part of it.

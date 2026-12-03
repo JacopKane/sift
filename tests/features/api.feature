@@ -65,7 +65,10 @@ Feature: Serving a survey to a browser
     When the browser surveys the machine and asks the model
     Then it still gets a plan for what the rules recognised
     And it is told the model could not be reached
+    And it is told how many things went unjudged, by a word that is also true for files
     And it is not told the survey failed
+    When the browser surveys only "Sites/old-project" and asks the model
+    Then it is told that 1 thing went unjudged
 
   Scenario: The stream says enough to draw with while it is still counting
     Given a machine that looks like a developer's Mac

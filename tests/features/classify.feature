@@ -110,4 +110,4 @@ Feature: Asking a model about what the catalog could not name
     Then the list, the totals and the map are the same as without those 8
     And the page says that 8 answers were ignored, and that 1 thing got no answer
     When I press + on a row for each of those 8
-    Then sift answers each time that it is out of date, and the basket stays empty
+    Then sift takes only "node_modules", as the row of its rule says, and answers for the others that they are out of date

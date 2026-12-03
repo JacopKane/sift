@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -49,12 +50,28 @@ def browser_surveys(machine: Machine) -> list[dict[str, Any]]:
 def browser_surveys_and_judges(
     request: pytest.FixtureRequest, machine: Machine
 ) -> list[dict[str, Any]]:
+    return _surveyed_and_judged(request, machine, machine.root)
+
+
+@when(
+    parsers.parse('the browser surveys only "{relpath}" and asks the model'),
+    target_fixture="events",
+)
+def browser_surveys_one_folder(
+    request: pytest.FixtureRequest, machine: Machine, relpath: str
+) -> list[dict[str, Any]]:
+    return _surveyed_and_judged(request, machine, machine.path(relpath))
+
+
+def _surveyed_and_judged(
+    request: pytest.FixtureRequest, machine: Machine, root: Path
+) -> list[dict[str, Any]]:
     # Only the slow scenarios need a key. The one about a model that will not answer
-    # shares this step and has to run without one.
+    # shares these steps and has to run without one.
     if request.node.get_closest_marker("slow") and not config.settings().api_key:
         pytest.skip(f"no API key configured for provider {config.settings().provider}")
     client = TestClient(create_app(home=machine.root), base_url="http://127.0.0.1")
-    response = client.get("/api/survey", params={"root": str(machine.root), "judge": True})
+    response = client.get("/api/survey", params={"root": str(root), "judge": True})
     assert response.status_code == 200
     return _events(response.text)
 
@@ -269,6 +286,19 @@ def told_the_model_failed(events: list[dict[str, Any]]) -> None:
         "it quietly returned a rules-only plan as though that were the whole "
         "answer — silence here is worse than the failure"
     )
+
+
+@then("it is told how many things went unjudged, by a word that is also true for files")
+def told_how_many_things(events: list[dict[str, Any]]) -> None:
+    (asked,) = [event["data"]["count"] for event in events if event["event"] == "judging"]
+    note = [event for event in events if event["event"] == "done"][-1]["data"]["note"]
+    assert note.startswith(f"{asked} things went unjudged: "), note
+
+
+@then("it is told that 1 thing went unjudged")
+def told_about_one_thing(events: list[dict[str, Any]]) -> None:
+    note = [event for event in events if event["event"] == "done"][-1]["data"]["note"]
+    assert note.startswith("1 thing went unjudged: "), note
 
 
 @then("it is not told the survey failed")

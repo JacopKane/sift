@@ -345,7 +345,7 @@ def asks_sift_to(client: TestClient, machine: Machine, who: str, action: str) ->
 
 def _what_the_page_shows(client: TestClient) -> dict[str, Any]:
     basket = client.get("/api/basket").json()
-    said = ("path", "size_bytes", "excluding")
+    said = ("path", "whole", "size_bytes", "excluding")
     return {"shown": [{key: item[key] for key in said} for item in basket["items"]]}
 
 
@@ -628,7 +628,13 @@ def shows_target(reply: Any, tabs: tuple[OpenPage, OpenPage], machine: Machine) 
     size = sum(path.stat().st_size for path in target.rglob("*") if path.is_file())
     assert reply.json() == {
         "items": [
-            {"path": str(target), "size_bytes": size, "verdict": "regenerable", "excluding": []}
+            {
+                "path": str(target),
+                "whole": True,
+                "size_bytes": size,
+                "verdict": "regenerable",
+                "excluding": [],
+            }
         ],
         "total_bytes": size,
     }
@@ -677,12 +683,17 @@ def answer_shows_what_is_held(
 
 
 NODE_MODULES, TARGET = "Sites/client-app/node_modules", "Sites/old-project/target"
-PICKED = {"node_modules": NODE_MODULES, "target": TARGET, "the rest of app": "Sites/app"}
+PICKED = {
+    "node_modules": NODE_MODULES,
+    "target": TARGET,
+    "the rest of app": "Sites/app",
+    "loose files in trip": "Sites/trip",
+}
 
 
 def _survey_and_pick(tab: OpenPage, machine: Machine, label: str) -> None:
-    """Press + next to that row. Only "the rest of app" needs an answer to be in the list."""
-    tab.survey(judged=[label] if label == "the rest of app" else [])
+    """Press + next to that row. No rule knows "app" and "trip", so those need an answer."""
+    tab.survey(judged=[] if label in ("node_modules", "target") else [label])
     path = str(machine.path(PICKED[label]))
     (row,) = [row for row in tab.rows() if path in row["paths"]]
     shown = {"size_bytes": row["size_bytes"], "excluding": row["excluding"]}
@@ -697,7 +708,15 @@ def two_tabs_that_show(
     client: TestClient, held: Quarantine, machine: Machine, label: str
 ) -> tuple[OpenPage, OpenPage]:
     app_with(machine, "one big film")
-    first, second = (OpenPage(client, held, machine.path("Sites")) for _ in range(2))
+    root = machine.path("Sites")
+    if label == "loose files in trip":
+        # Nothing but loose files, so that row and the whole folder have the same size.
+        # The link in it goes only with the whole folder.
+        root = machine.path("Sites/trip")
+        root.mkdir()
+        (root / "tickets.txt").write_bytes(b"t" * 5 * KB)
+        (root / "photos").symlink_to(machine.path("Documents"))
+    first, second = (OpenPage(client, held, root) for _ in range(2))
     _survey_and_pick(first, machine, label)
     second.load_basket()
     assert [item["path"] for item in second.basket["items"]] == [str(machine.path(PICKED[label]))]
@@ -727,6 +746,14 @@ def picked_again_with_the_film_elsewhere(tabs: tuple[OpenPage, OpenPage], machin
     (app / "holiday/film.iso").rename(app / "films/film.iso")
     _survey_and_pick(tabs[1], machine, "the rest of app")
     _differ_only_in("excluding", tabs)
+
+
+@given(
+    "since then, in the second tab, I put the whole of trip in the basket, which has the same size"
+)
+def took_the_whole_folder(tabs: tuple[OpenPage, OpenPage]) -> None:
+    assert tabs[1].take(tabs[1].root, taking="folder").status_code == 200
+    _differ_only_in("whole", tabs)
 
 
 def _differ_only_in(what: str, tabs: tuple[OpenPage, OpenPage]) -> None:
@@ -846,6 +873,16 @@ def moved_once(second_answer: Any, held: Quarantine, machine: Machine) -> None:
     assert [line.original for line in held.held()] == [machine.path(NODE_MODULES)]
 
 
+@when(
+    "the first tab names it twice as it empties, with a wrong size before the right one",
+    target_fixture="refusal",
+)
+def names_it_twice(tabs: tuple[OpenPage, OpenPage], lay_of_sites: dict[str, Any]) -> Any:
+    (right,) = tabs[0].basket["items"]
+    said_twice = {"items": [{**right, "size_bytes": right["size_bytes"] + 1}, right]}
+    return press_empty(tabs[0].client, tabs[0].root, said_twice)
+
+
 @given(
     "the second tab is emptying it, and has to wait for another sift",
     target_fixture="waiting",
@@ -900,6 +937,68 @@ def told_and_shows_target(refusal: Any, machine: Machine, client: TestClient) ->
     assert [item["path"] for item in basket["items"]] == [str(machine.path(TARGET))]
     assert basket == client.get("/api/basket").json()
     assert machine.path(TARGET).exists()
+
+
+@when("I take everything out in the first tab", target_fixture="cleared")
+def take_everything_out(
+    client: TestClient, waiting: tuple[ThreadPoolExecutor, int, Future[Receipt]]
+) -> Future[Any]:
+    cleared = waiting[0].submit(client.delete, "/api/basket")
+    time.sleep(0.2)
+    return cleared
+
+
+@then('that waits too, and it is told that the basket is empty only after "node_modules" moved')
+def cleared_after_it_moved(
+    waiting: tuple[ThreadPoolExecutor, int, Future[Receipt]],
+    cleared: Future[Any],
+    held: Quarantine,
+    machine: Machine,
+) -> None:
+    _, lock, emptying = waiting
+    assert not cleared.done(), f"it was told {cleared.result().json()}"
+    assert machine.path(NODE_MODULES).exists()
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    assert cleared.result(timeout=30).json() == {"items": [], "total_bytes": 0}
+    assert [line.original for line in held.held()] == [machine.path(NODE_MODULES)]
+    assert emptying.result(timeout=30).refused == []
+
+
+@given('a disk that takes "sites" for "Sites"')
+def ignores_capitals(machine: Machine) -> None:
+    if not machine.path("sites").exists():
+        pytest.skip("this disk tells capitals apart")
+
+
+@given(
+    'I put "node_modules" in the basket in a survey of "Sites", and again in one of "sites"',
+    target_fixture="tab",
+)
+def picked_in_two_spellings(client: TestClient, held: Quarantine, machine: Machine) -> OpenPage:
+    for spelled in ("Sites", "sites"):
+        tab = OpenPage(client, held, machine.path(spelled))
+        tab.survey(judged=[])
+        picked = tab.root / "client-app/node_modules"
+        assert tab.take(picked, taking="folder").status_code == 200
+    assert len(tab.basket["items"]) == 2
+    return tab
+
+
+@when("I empty that basket", target_fixture="reply")
+def empty_that_basket(tab: OpenPage) -> Any:
+    return tab.press_empty()
+
+
+@then("the answer says that 1 thing moved and nothing stayed")
+def one_moved(reply: Any) -> None:
+    assert reply.status_code == 200, reply.text
+    assert (reply.json()["rows"], reply.json()["refused"]) == (_rows(moved=1), [])
+
+
+@then("the answer says that 1 thing came back and nothing stayed")
+def one_came_back(undone: dict[str, Any], machine: Machine) -> None:
+    assert (undone["rows"], undone["refused"]) == (_rows(moved=1), [])
+    assert machine.path(NODE_MODULES).is_dir()
 
 
 LOOSE = "loose files in Downloads"

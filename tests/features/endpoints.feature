@@ -48,10 +48,11 @@ Feature: What the browser can do
     Then everything that basket shows is in the Trash, and everything else is where it was
 
     Examples:
-      | row             | what happened                                                        |
-      | node_modules    | I put "target" in the basket too                                     |
-      | target          | I surveyed and picked it again after it grew                         |
-      | the rest of app | I surveyed and picked it again after its film went to another folder |
+      | row                 | what happened                                                        |
+      | node_modules        | I put "target" in the basket too                                     |
+      | target              | I surveyed and picked it again after it grew                         |
+      | the rest of app     | I surveyed and picked it again after its film went to another folder |
+      | loose files in trip | I put the whole of trip in the basket, which has the same size       |
 
   Scenario: A page that does not say what it shows empties nothing
     Given two tabs that both show "node_modules" in the basket
@@ -60,12 +61,31 @@ Feature: What the browser can do
     When I empty the basket in the first tab, and press Empty in that old page again
     Then "node_modules" moved once, and the old page is told that nothing was left to move
 
+  Scenario: A request that names one thing twice empties nothing
+    Given two tabs that both show "node_modules" in the basket
+    When the first tab names it twice as it empties, with a wrong size before the right one
+    Then it is told that the basket changed in another tab, and nothing moved
+
   Scenario: What another tab adds while an emptying waits for its turn stays
     Given two tabs that both show "node_modules" in the basket
     And the second tab is emptying it, and has to wait for another sift
     When I press Empty in the first tab too, and "target" is put in the basket before its turn
     Then the second tab moved "node_modules", and nothing else
     And the first tab is told that the basket changed, and shows only "target", which is where it was
+
+  Scenario: Taking everything out waits for an emptying that has begun
+    Given two tabs that both show "node_modules" in the basket
+    And the second tab is emptying it, and has to wait for another sift
+    When I take everything out in the first tab
+    Then that waits too, and it is told that the basket is empty only after "node_modules" moved
+
+  Scenario: One folder that I picked in two spellings counts once
+    Given a disk that takes "sites" for "Sites"
+    And I put "node_modules" in the basket in a survey of "Sites", and again in one of "sites"
+    When I empty that basket
+    Then the answer says that 1 thing moved and nothing stayed
+    When I press Undo
+    Then the answer says that 1 thing came back and nothing stayed
 
   Scenario: An emptying counts what I picked, not every file in it
     Given I picked "node_modules", "Documents", the contract in Documents, "target" and the loose files in Downloads

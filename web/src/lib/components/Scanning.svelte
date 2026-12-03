@@ -32,7 +32,7 @@
 			{/if}
 		</span>
 		<span class="label flex-1" style="color: var(--text)">
-			{judging ? `Judging ${judging} folders the rules could not name` : 'Reading folders'}
+			{judging ? `Judging ${judging} ${judging === 1 ? 'thing' : 'things'} the rules could not name` : 'Reading folders'}
 		</span>
 		<span class="tabular text-[13px]">{size(bytes)}</span>
 	</div>

@@ -21,7 +21,7 @@ from sift.api.app import _done
 from sift.classify.classifier import _Judgement, _render_one, answers_from
 from sift.models import Candidate, Classification, ScanNode, Verdict
 from sift.plan import build_plan
-from sift.quarantine import Quarantine
+from sift.quarantine import Quarantine, size_of
 from sift.survey import candidates_for_model
 from tests.machine import KB, Machine
 from tests.steps.conftest import CallCounter, OpenPage, layout, tree_of
@@ -334,17 +334,28 @@ def press_plus_on_each(
     asked: Asked, reply: list[_Judgement], odd_ones: list[str]
 ) -> list[tuple[str, Any]]:
     asked.tell([*reply, *(_says(path, Verdict.REGENERABLE) for path in odd_ones)])
-    # What the page would send for a row that such an answer made.
-    return [
-        (spelled, asked.page.take(spelled, taking="row", size_bytes=0, excluding=[]))
-        for spelled in odd_ones
-    ]
+    rows = {path: row for row in asked.page.rows() for path in row["paths"]}
+
+    def press_plus(spelled: str) -> Any:
+        # When it has no row, this is what the page would show if the answer had made one.
+        size = size_of(Path(spelled)) if Path(spelled).is_absolute() else 0
+        row = rows.get(spelled, {"size_bytes": size, "excluding": []})
+        shown = {"size_bytes": row["size_bytes"], "excluding": row["excluding"]}
+        return asked.page.take(spelled, taking="row", **shown)
+
+    return [(spelled, press_plus(spelled)) for spelled in odd_ones]
 
 
-@then("sift answers each time that it is out of date, and the basket stays empty")
-def each_is_out_of_date(asked: Asked, replies: list[tuple[str, Any]]) -> None:
+@then(
+    'sift takes only "node_modules", as the row of its rule says, '
+    "and answers for the others that they are out of date"
+)
+def only_the_row_of_the_rule(asked: Asked, replies: list[tuple[str, Any]]) -> None:
+    node_modules = asked.page.root / "client-app/node_modules"
     assert len(replies) == 8
-    assert [(spelled, reply.status_code) for spelled, reply in replies] == [
-        (spelled, 409) for spelled, _ in replies
-    ]
-    assert not asked.page.client.delete("/api/basket").json()["items"]
+    assert {spelled: reply.status_code for spelled, reply in replies} == {
+        spelled: 200 if spelled == str(node_modules) else 409 for spelled, _ in replies
+    }
+    (item,) = asked.page.load_basket().json()["items"]
+    assert item["path"] == str(node_modules) and item["verdict"] == "regenerable"
+    assert item["size_bytes"] == size_of(node_modules) and item["whole"]
