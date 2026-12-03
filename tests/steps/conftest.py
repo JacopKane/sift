@@ -306,7 +306,8 @@ class OpenPage:
     def undo(self) -> Receipt:
         response = self.client.post("/api/undo")
         assert response.status_code == 200, response.text
-        return Receipt(refused=response.json().get("refused", []))
+        told = response.json()
+        return Receipt(refused=told["refused"], gone=told["gone"])
 
 
 @pytest.fixture

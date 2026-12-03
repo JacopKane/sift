@@ -6,19 +6,29 @@ pointed somewhere disposable. Nothing here calls a model.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import shutil
 import time
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
 from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
 from sift.quarantine import Quarantine
 from tests.machine import KB, Machine
-from tests.steps.conftest import OpenPage, layout, small_enough_to_be_loose
+from tests.steps.conftest import (
+    OpenPage,
+    layout,
+    only_on_a_mac,
+    run,
+    small_enough_to_be_loose,
+)
 
 scenarios("endpoints.feature")
 
@@ -566,3 +576,300 @@ def emptying_leaves_it(old_tab: OpenPage, reply: Any, kept: str) -> None:
         for name, seen in old_tab.before.items()
         if name == prefix or name.startswith(f"{prefix}/")
     }
+
+
+# ------------------------------------------- what the page shows afterwards ----
+
+
+def _rows(**counts: int) -> dict[str, int]:
+    return {"moved": 0, "in_part": 0, "stayed": 0, "gone": 0, "already_back": 0, **counts}
+
+
+@given(
+    parsers.parse(
+        'the page is open in two tabs, and I put "{relpath}" in the basket in the second'
+    ),
+    target_fixture="tabs",
+)
+def two_tabs_and_one_thing(
+    client: TestClient, held: Quarantine, machine: Machine, relpath: str
+) -> tuple[OpenPage, OpenPage]:
+    first, second = (OpenPage(client, held, machine.path("Sites")) for _ in range(2))
+    first.survey(judged=[])
+    second.survey(judged=[])
+    assert second.take(machine.path(relpath), taking="folder").status_code == 200
+    return first, second
+
+
+@when("I load the first tab again", target_fixture="reply")
+def load_again(client: TestClient) -> Any:
+    return client.get("/api/basket")
+
+
+@then('it shows that "target" is in the basket, with its size and what it was judged to be')
+def shows_target(reply: Any, tabs: tuple[OpenPage, OpenPage], machine: Machine) -> None:
+    assert reply.status_code == 200, reply.text
+    target = machine.path("Sites/old-project/target")
+    size = sum(path.stat().st_size for path in target.rglob("*") if path.is_file())
+    assert reply.json() == {
+        "items": [{"path": str(target), "size_bytes": size, "verdict": "regenerable"}],
+        "total_bytes": size,
+    }
+
+
+@when(
+    parsers.parse(
+        'I empty the basket in the first tab, and put "{relpath}" in it in the second meanwhile'
+    )
+)
+def empty_while_the_second_adds(
+    tabs: tuple[OpenPage, OpenPage], held: Quarantine, machine: Machine, relpath: str
+) -> None:
+    OpenPage(tabs[1].client, held, machine.root).survey(judged=[])
+    with ThreadPoolExecutor() as pool, open(held.lock_path, "a") as lock:
+        # What a second sift does. The emptying has read the basket, and waits for this.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        emptying = pool.submit(tabs[0].empty)
+        time.sleep(0.5)
+        assert not emptying.done()
+        added = tabs[1].client.post(
+            "/api/basket",
+            json={
+                "root": str(machine.root),
+                "path": str(machine.path(relpath)),
+                "taking": "folder",
+            },
+        )
+        assert added.status_code == 200, added.text
+        assert len(added.json()["items"]) == 2
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        assert len(emptying.result(timeout=30).moved) == 1
+
+
+@then(
+    parsers.parse('the answer to the first tab shows "{relpath}" in the basket, and nothing else')
+)
+def answer_shows_what_is_held(
+    tabs: tuple[OpenPage, OpenPage], client: TestClient, machine: Machine, relpath: str
+) -> None:
+    basket = tabs[0].payload["basket"]
+    assert [item["path"] for item in basket["items"]] == [str(machine.path(relpath))]
+    assert basket == client.get("/api/basket").json()
+
+
+LOOSE = "loose files in Downloads"
+
+
+@pytest.fixture
+def page(client: TestClient, held: Quarantine, machine: Machine) -> OpenPage:
+    downloads = machine.path("Downloads")
+    small_enough_to_be_loose(downloads)
+    # With a folder in there that a rule knows, the files beside it are a row of their own.
+    (downloads / "old-site/node_modules").mkdir(parents=True)
+    (downloads / "old-site/package.json").write_bytes(b"{}")
+    (downloads / "old-site/node_modules/react.js").write_bytes(b"r" * 300 * KB)
+    page = OpenPage(client, held, machine.root)
+    page.survey(judged=[LOOSE])
+    return page
+
+
+def _pick(page: OpenPage, machine: Machine, *relpaths: str) -> None:
+    page.put_row_in_basket(LOOSE)
+    for relpath in relpaths:
+        assert page.take(machine.path(relpath), taking="folder").status_code == 200
+
+
+NODE_MODULES, TARGET = "Sites/client-app/node_modules", "Sites/old-project/target"
+
+
+@given(
+    'I picked "node_modules", "Documents", the contract in Documents, "target" '
+    "and the loose files in Downloads"
+)
+def picked_five(page: OpenPage, machine: Machine) -> None:
+    contract = "Documents/contract-signed.pdf"
+    _pick(page, machine, NODE_MODULES, "Documents", contract, TARGET)
+
+
+@given(
+    'two of the loose files are locked, and nobody may change the folder that holds "target"',
+    target_fixture="locked",
+)
+def two_locked(machine: Machine, held: Quarantine) -> Iterator[list[Path]]:
+    only_on_a_mac("only macOS and the BSDs can lock a file")
+    downloads = machine.path("Downloads")
+    locked = [downloads / name for name in ("installer.dmg", "invoice-2024-02.pdf")]
+    run("chflags", "uchg", *locked)
+    machine.path("Sites/old-project").chmod(0o555)
+    yield locked
+    machine.path("Sites/old-project").chmod(0o755)
+    run("chflags", "-R", "nouchg", downloads, held.root)
+
+
+@when("I empty all of that", target_fixture="emptied")
+def empty_all(page: OpenPage) -> dict[str, Any]:
+    page.empty()
+    return page.payload
+
+
+@then("the answer says that 2 things moved, 1 moved only in part and 1 stayed")
+def counts_what_i_picked(emptied: dict[str, Any], machine: Machine) -> None:
+    assert len(emptied["moved"]) > 4, "the row of loose files is many lines in the record"
+    assert not machine.path("Documents").exists()
+    assert emptied["rows"] == _rows(moved=2, in_part=1, stayed=1)
+
+
+@then('it gives a reason for "target" and for each locked file, and for nothing else')
+def reasons_for_what_stayed(emptied: dict[str, Any], machine: Machine, locked: list[Path]) -> None:
+    assert sorted(emptied["refused"]) == sorted(
+        [
+            *(f"{file} is locked, so it stayed where it is." for file in locked),
+            f"{machine.path(TARGET)} sits in a folder that cannot be changed, "
+            "so it stayed where it is.",
+        ]
+    )
+
+
+@then(
+    "the list has no row for what moved, and the row of loose files holds only the two locked ones"
+)
+def list_after_emptying(page: OpenPage, machine: Machine, locked: list[Path]) -> None:
+    listed = {path for row in page.rows() for path in row["paths"]}
+    assert str(machine.path(TARGET)) in listed
+    assert not {str(machine.path(path)) for path in (NODE_MODULES, "Documents")} & listed
+    assert page.row(LOOSE)["size_bytes"] == sum(file.stat().st_size for file in locked)
+
+
+@given(
+    'I emptied "Library/Caches", "node_modules", "target", "Documents" '
+    "and the loose files in Downloads",
+    target_fixture="held_at",
+)
+def emptied_five(page: OpenPage, machine: Machine, held: Quarantine) -> dict[Path, Path]:
+    _pick(page, machine, "Library/Caches", NODE_MODULES, TARGET, "Documents")
+    assert page.empty().refused == []
+    return {line.original: line.held_at for line in held.held()}
+
+
+@given('since then new things are where "node_modules" and one of the loose files were')
+def new_things_in_place(machine: Machine, held_at: dict[Path, Path]) -> None:
+    machine.path(NODE_MODULES).mkdir()
+    (machine.path(NODE_MODULES) / "new.js").write_text("made since then")
+    machine.path("Downloads/notes.txt").write_text("made since then")
+
+
+@given('"target" was deleted from the Trash in Finder, and "Documents" was put back by hand')
+def deleted_and_put_back(machine: Machine, held_at: dict[Path, Path]) -> None:
+    shutil.rmtree(held_at[machine.path(TARGET)])
+    held_at[machine.path("Documents")].rename(machine.path("Documents"))
+
+
+@when("I press Undo", target_fixture="undone")
+@when("I press Undo again", target_fixture="undone")
+def press_undo(client: TestClient) -> dict[str, Any]:
+    response = client.post("/api/undo")
+    assert response.status_code == 200, response.text
+    return dict(response.json())
+
+
+@then(
+    "the answer says that 1 thing came back, 1 only in part, 1 could not, "
+    "1 was in its place already and 1 is gone"
+)
+def counts_what_came_back(undone: dict[str, Any], machine: Machine) -> None:
+    assert undone["rows"] == _rows(moved=1, in_part=1, stayed=1, already_back=1, gone=1)
+    assert str(machine.path("Library/Caches")) in undone["restored"]
+    assert undone["already_back"] == [str(machine.path("Documents"))]
+    in_downloads = [path for path in undone["restored"] if "/Downloads/" in path]
+    assert len(in_downloads) > 2, "the rest of the loose files did not come back"
+
+
+def _could_not_go_back(machine: Machine) -> list[str]:
+    return [
+        f"{machine.path(path)} stayed in the Trash, because something is in its place."
+        for path in ("Downloads/notes.txt", NODE_MODULES)
+    ]
+
+
+@then('each reason is about its own thing, and "target" is not among what could not go back')
+def reasons_apart(undone: dict[str, Any], machine: Machine) -> None:
+    assert sorted(undone["refused"]) == _could_not_go_back(machine)
+    (gone,) = undone["gone"]
+    assert gone.startswith(f"{machine.path(TARGET)} is not in the Trash, ")
+
+
+@then("the answer still says what could not go back, and no longer mentions the rest")
+def only_what_could_not(undone: dict[str, Any], machine: Machine) -> None:
+    assert sorted(undone["refused"]) == _could_not_go_back(machine)
+    assert undone["restored"] == undone["already_back"] == undone["gone"] == []
+    assert undone["rows"] == _rows(stayed=2)
+
+
+@given('I emptied the loose files in Downloads and "node_modules"', target_fixture="held_at")
+def emptied_two(page: OpenPage, machine: Machine, held: Quarantine) -> dict[Path, Path]:
+    _pick(page, machine, NODE_MODULES)
+    assert page.empty().refused == []
+    return {line.original: line.held_at for line in held.held()}
+
+
+@given(
+    "one of the loose files was deleted from the Trash in Finder, and another was put back by hand"
+)
+def one_deleted_one_put_back(machine: Machine, held_at: dict[Path, Path]) -> None:
+    held_at[machine.path("Downloads/notes.txt")].unlink()
+    put_back = machine.path("Downloads/installer.dmg")
+    held_at[put_back].rename(put_back)
+
+
+@given('I emptied a new "node_modules" from the same place')
+def emptied_a_new_one(page: OpenPage, machine: Machine) -> None:
+    machine.path(NODE_MODULES).mkdir()
+    (machine.path(NODE_MODULES) / "new.js").write_text("made since then")
+    page.survey(judged=[])
+    assert page.take(machine.path(NODE_MODULES), taking="folder").status_code == 200
+    assert page.empty().refused == []
+
+
+@then("the answer says that 1 thing came back, 1 only in part and 1 could not")
+def counts_each_pick_once(undone: dict[str, Any], machine: Machine) -> None:
+    assert undone["rows"] == _rows(moved=1, in_part=1, stayed=1)
+    assert undone["already_back"] == [str(machine.path("Downloads/installer.dmg"))]
+    (gone,) = undone["gone"]
+    assert gone.startswith(f"{machine.path('Downloads/notes.txt')} is not in the Trash, ")
+
+
+@then('the new "node_modules" is in its place, and the old one is still in the Trash')
+def new_one_in_place(machine: Machine, held_at: dict[Path, Path], held: Quarantine) -> None:
+    old = machine.path(NODE_MODULES)
+    assert [path.name for path in old.iterdir()] == ["new.js"]
+    assert [(line.original, line.held_at) for line in held.held()] == [(old, held_at[old])]
+    assert held_at[old].exists()
+
+
+@given("an older sift left a record file that cannot be read", target_fixture="older_record")
+def older_record_cannot_be_read(held: Quarantine) -> Path:
+    held.older_record_path.write_text('[{"original": "/Users/', encoding="utf-8")
+    return held.older_record_path
+
+
+@then(
+    "the answer says that 1 thing moved and nothing stayed, "
+    "and names the older record apart from that"
+)
+def moved_and_the_older_record(emptied: dict[str, Any], older_record: Path) -> None:
+    _one_row_and_the_older_record(emptied, older_record)
+
+
+@then(
+    "the answer says that 1 thing came back and nothing stayed, "
+    "and names the older record apart from that"
+)
+def came_back_and_the_older_record(undone: dict[str, Any], older_record: Path) -> None:
+    _one_row_and_the_older_record(undone, older_record)
+
+
+def _one_row_and_the_older_record(answer: dict[str, Any], older_record: Path) -> None:
+    assert answer["rows"] == _rows(moved=1)
+    assert answer["refused"] == []
+    (about_it,) = answer["about_the_record"]
+    assert str(older_record) in about_it and "nothing was taken over" in about_it

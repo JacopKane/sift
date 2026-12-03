@@ -17,6 +17,7 @@
 	import Totals, { type Total } from '$lib/components/Totals.svelte';
 	import Scanning from '$lib/components/Scanning.svelte';
 	import { size, type Verdict } from '$lib/format';
+	import { movedInWords, putBackInWords, reasons } from '$lib/outcome';
 	import type { Plan, AskResult, BasketState, DuplicateReport, Taking } from '$lib/types';
 
 	const STEPS = ['Choose', 'Review', 'Reclaim'];
@@ -245,11 +246,10 @@
 		plan = body.plan;
 		chart = body.chart;
 		duplicates = null;
-		basket = { items: [], total_bytes: 0 };
-		status = body.refused.length
-			? `moved ${size(body.freed_bytes)}, ${body.refused.length} could not move`
-			: `moved ${size(body.freed_bytes)} to the Trash`;
-		problem = body.refused.length ? body.refused.join('\n') : '';
+		// Not always empty, because another tab can have put something in meanwhile.
+		basket = body.basket;
+		status = movedInWords(body, body.freed_bytes);
+		problem = reasons(body);
 	}
 
 	async function clearBasket() {
@@ -257,8 +257,17 @@
 	}
 
 	async function undo() {
-		const body = await (await fetch('/api/undo', { method: 'POST' })).json();
-		status = `put ${body.restored.length} back`;
+		const res = await fetch('/api/undo', { method: 'POST' }).catch(() => null);
+		if (!res?.ok) {
+			status = 'undo did not finish';
+			problem =
+				'Undo did not finish, so some things may still be in the Trash. The terminal sift runs in may say why.';
+			return;
+		}
+		const body = await res.json();
+		status = putBackInWords(body);
+		// Set without reasons too, or those of the last emptying would stay.
+		problem = reasons(body);
 	}
 
 	async function loadDuplicates() {
@@ -287,7 +296,12 @@
 	// `sift ~/Projects` points the window at that folder. Honouring it here is
 	// what makes naming a folder on the command line mean anything; without it
 	// the argument is accepted, passed along, and quietly dropped.
-	onMount(() => {
+	onMount(async () => {
+		// Sift keeps the basket when the page is loaded again. Asked before a survey, so
+		// a late answer cannot replace what was just put in.
+		const held = await fetch('/api/basket').catch(() => null);
+		if (held?.ok) basket = await held.json();
+
 		const asked = new URLSearchParams(location.search).get('root');
 		if (asked) survey(asked);
 	});
@@ -369,7 +383,9 @@
 						style="border-color: var(--review); background: var(--review-bg); color: var(--text)"
 						role="alert"
 					>
-						<span class="flex-1 whitespace-pre-line">{problem}</span>
+						<span class="scroller max-h-40 min-w-0 flex-1 wrap-anywhere whitespace-pre-line">
+							{problem}
+						</span>
 						<button
 							type="button"
 							onclick={() => (surveyedRoot ? survey(surveyedRoot) : restart())}

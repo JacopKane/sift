@@ -31,6 +31,48 @@ Feature: What the browser can do
     When the browser empties the basket
     Then ".ssh" is gone from where it was
 
+  Scenario: A page that is loaded again shows the basket that sift holds
+    Given the page is open in two tabs, and I put "Sites/old-project/target" in the basket in the second
+    When I load the first tab again
+    Then it shows that "target" is in the basket, with its size and what it was judged to be
+    When I empty the basket in the first tab, and put "Library/Caches" in it in the second meanwhile
+    Then the answer to the first tab shows "Library/Caches" in the basket, and nothing else
+
+  Scenario: An emptying counts what I picked, not every file in it
+    Given I picked "node_modules", "Documents", the contract in Documents, "target" and the loose files in Downloads
+    And two of the loose files are locked, and nobody may change the folder that holds "target"
+    When I empty all of that
+    Then the answer says that 2 things moved, 1 moved only in part and 1 stayed
+    And it gives a reason for "target" and for each locked file, and for nothing else
+    And the list has no row for what moved, and the row of loose files holds only the two locked ones
+
+  Scenario: Undo tells apart what came back, what could not and what is gone
+    Given I emptied "Library/Caches", "node_modules", "target", "Documents" and the loose files in Downloads
+    And since then new things are where "node_modules" and one of the loose files were
+    And "target" was deleted from the Trash in Finder, and "Documents" was put back by hand
+    When I press Undo
+    Then the answer says that 1 thing came back, 1 only in part, 1 could not, 1 was in its place already and 1 is gone
+    And each reason is about its own thing, and "target" is not among what could not go back
+    When I press Undo again
+    Then the answer still says what could not go back, and no longer mentions the rest
+
+  Scenario: Undo counts each pick once, whatever became of its files
+    Given I emptied the loose files in Downloads and "node_modules"
+    And one of the loose files was deleted from the Trash in Finder, and another was put back by hand
+    And I emptied a new "node_modules" from the same place
+    When I press Undo
+    Then the answer says that 1 thing came back, 1 only in part and 1 could not
+    And the new "node_modules" is in its place, and the old one is still in the Trash
+
+  Scenario: What is wrong with an older record is not counted as a thing that stayed
+    Given an older sift left a record file that cannot be read
+    When the browser surveys the machine
+    And the browser baskets "Sites/client-app/node_modules"
+    And the browser empties the basket
+    Then the answer says that 1 thing moved and nothing stayed, and names the older record apart from that
+    When I press Undo
+    Then the answer says that 1 thing came back and nothing stayed, and names the older record apart from that
+
   Scenario: A row that is out of date takes nothing
     Given one survey of Downloads is open in two tabs
     And I emptied the row "loose files in Downloads" in the first tab
