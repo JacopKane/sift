@@ -481,6 +481,322 @@ def _untouched_behind_the_link(app: Path, held: Quarantine, elsewhere: Path) -> 
     assert set(_lines(held)) == {app / name for name in ("README.md", "src", "logs")}
 
 
+@given(
+    'after that survey "README.md" and "src" are replaced by links, '
+    'and a new link "latest" appears',
+    target_fixture="new_links",
+)
+def readme_and_src_became_links(machine: Machine) -> dict[str, str]:
+    app, aside = machine.path("Sites/app"), machine.path("as it was")
+    aside.mkdir()
+    new_links = {name: str(aside / name) for name in ("README.md", "src")}
+    for name, place in new_links.items():
+        (app / name).rename(place)
+        (app / name).symlink_to(place)
+    (app / "latest").symlink_to("logs/january.log")
+    return new_links
+
+
+@then(
+    '"README.md" and "src" stay as links, and the receipt says that they are not what '
+    "the survey saw"
+)
+def became_links_and_stayed(
+    open_page: OpenPage, receipt: Receipt, new_links: dict[str, str]
+) -> None:
+    app = open_page.root / "app"
+    assert {name: os.readlink(app / name) for name in new_links} == new_links
+    assert sorted(receipt.refused) == [
+        f"{app / name} is no longer what the survey saw, so it stayed where it is."
+        for name in sorted(new_links)
+    ]
+
+
+@then('"latest" is in the Trash as a link, with everything else of that row')
+def latest_went_as_a_link(open_page: OpenPage, held: Quarantine) -> None:
+    app, lines = open_page.root / "app", _lines(held)
+    assert set(lines) == {
+        app / name for name in ("latest", "logs", "config/app.ini", "config/local/draft.txt")
+    }
+    assert os.readlink(lines[app / "latest"]) == "logs/january.log"
+
+
+# -------------------------------------------- what has become something else ----
+
+
+def _make_backup(place: Path, kind: str, says: bytes) -> None:
+    if kind == "folder":
+        place.mkdir()
+        (place / "letters.txt").write_bytes(says * 500)
+    else:
+        # Big enough for the survey to make it a row of its own.
+        place.write_bytes(says * (1200 * KB // len(says)))
+
+
+@given(
+    parsers.parse('a {kind} "backup" in Sites, with a row of its own'),
+    target_fixture="open_page",
+)
+def backup_with_its_row(
+    client: TestClient, held: Quarantine, machine: Machine, kind: str
+) -> OpenPage:
+    page = OpenPage(client, held, machine.path("Sites"))
+    _make_backup(page.root / "backup", kind, b"as the survey saw it ")
+    page.survey(judged=["backup"])
+    assert page.row("backup")["paths"] == [str(page.root / "backup")]
+    return page
+
+
+@given(
+    parsers.parse('its row is in the basket, and after that "backup" has become {something_else}'),
+    target_fixture="became",
+)
+def backup_became(open_page: OpenPage, machine: Machine, something_else: str) -> dict[str, Any]:
+    open_page.put_row_in_basket("backup")
+    place, elsewhere = open_page.root / "backup", machine.path("Archive/clients-2021")
+    place.rename(machine.path("moved away"))
+    if something_else == "a folder of photos":
+        place.mkdir()
+        (place / "beach.jpg").write_bytes(b"the only copy of a photo")
+    elif something_else == "a file":
+        place.write_bytes(b"the only copy of a letter")
+    elif something_else == "a pipe":
+        os.mkfifo(place)
+    else:
+        to_a_file = something_else == "a link to another file"
+        assert to_a_file or something_else == "a link to a folder elsewhere"
+        place.symlink_to(elsewhere / "final-delivery.zip" if to_a_file else elsewhere)
+    return layout(open_page.root)
+
+
+@then(
+    '"backup" never moved, and the receipt says that it is no longer what the survey saw',
+)
+def backup_never_moved(
+    open_page: OpenPage, held: Quarantine, receipt: Receipt, became: dict[str, Any]
+) -> None:
+    assert layout(open_page.root) == became
+    assert held.held() == []
+    backup = open_page.root / "backup"
+    _says_in_words(receipt, f"{backup} is no longer what the survey saw")
+
+
+@then("the same happens when I take it as the button on an Ask answer does")
+def the_same_for_an_ask_answer(
+    open_page: OpenPage, held: Quarantine, became: dict[str, Any]
+) -> None:
+    assert open_page.take(open_page.root / "backup", taking="folder").status_code == 200
+    backup_never_moved(open_page, held, open_page.empty(), became)
+
+
+@when(
+    parsers.parse('"backup" is a {kind} again, with new contents, and I take its row'),
+    target_fixture="receipt",
+)
+def backup_is_itself_again(open_page: OpenPage, machine: Machine, kind: str) -> Receipt:
+    backup = open_page.root / "backup"
+    backup.rename(machine.path("what it had become"))
+    _make_backup(backup, kind, b"edited since ")
+    open_page.put_row_in_basket("backup")
+    return open_page.empty()
+
+
+@then('"backup" is in the Trash with its new contents')
+def backup_is_held(open_page: OpenPage, held: Quarantine, receipt: Receipt) -> None:
+    assert receipt.refused == []
+    lines = _lines(held)
+    assert set(lines) == {open_page.root / "backup"}
+    (held_at,) = lines.values()
+    contents = held_at / "letters.txt" if held_at.is_dir() else held_at
+    assert contents.read_bytes().startswith(b"edited since ")
+
+
+@given('Downloads with the pipes "player.pipe" and "old.pipe"')
+def downloads_with_pipes(machine: Machine) -> None:
+    for name in ("player.pipe", "old.pipe"):
+        os.mkfifo(machine.path("Downloads") / name)
+
+
+@given(
+    'I survey Downloads, and after that "old.pipe" has become a file', target_fixture="open_page"
+)
+def survey_then_pipe_became_a_file(
+    client: TestClient, held: Quarantine, machine: Machine
+) -> OpenPage:
+    page = OpenPage(client, held, machine.path("Downloads"))
+    page.survey(judged=[])
+    (page.root / "old.pipe").rename(machine.path("moved away"))
+    (page.root / "old.pipe").write_bytes(b"the only copy of a letter")
+    return page
+
+
+@when(
+    "I take both, as the button on an Ask answer does, and empty the basket",
+    target_fixture="receipt",
+)
+def take_both_pipes(open_page: OpenPage) -> Receipt:
+    for name in ("player.pipe", "old.pipe"):
+        assert open_page.take(open_page.root / name, taking="folder").status_code == 200
+    return open_page.empty()
+
+
+@then('"player.pipe" is in the Trash as the same pipe')
+def player_pipe_held(open_page: OpenPage, held: Quarantine) -> None:
+    lines = _lines(held)
+    assert set(lines) == {open_page.root / "player.pipe"}
+    _moved_by_rename(open_page, lines)
+    assert lines[open_page.root / "player.pipe"].is_fifo()
+
+
+@then(
+    '"old.pipe" never moved, and the receipt says that it is no longer what the survey saw',
+)
+def old_pipe_never_moved(open_page: OpenPage, receipt: Receipt) -> None:
+    assert layout(open_page.root) == {
+        name: seen for name, seen in open_page.before.items() if name != "player.pipe"
+    }
+    assert receipt.refused == [
+        f"{open_page.root / 'old.pipe'} is no longer what the survey saw, so it stayed where it is."
+    ]
+
+
+@then('"player.pipe" is back, and still the same pipe')
+def player_pipe_is_back(open_page: OpenPage, held: Quarantine) -> None:
+    assert layout(open_page.root) == open_page.before
+    assert held.held() == []
+
+
+# --------------------------------------------- when the surveyed folder is a link ----
+
+
+@given(
+    'a link "My downloads" to Downloads, with a pipe among the loose files there',
+    target_fixture="pipe",
+)
+def link_to_downloads(machine: Machine) -> str:
+    downloads = machine.path("Downloads")
+    small_enough_to_be_loose(downloads)
+    (downloads / "trip").mkdir()
+    (downloads / "trip" / "tickets.txt").write_bytes(b"ticket " * 500)
+    os.mkfifo(downloads / "player.pipe")
+    machine.path("My downloads").symlink_to(downloads)
+    return "player.pipe"
+
+
+@given('a link "Old Mac" to the folder that holds Downloads')
+def link_above_downloads(machine: Machine) -> None:
+    machine.path("Old Mac").symlink_to(machine.path("Downloads").parent)
+
+
+@given(
+    parsers.parse(
+        'I survey "{surveyed}", and its loose files and its folder "trip" are judged '
+        "to rebuild themselves"
+    ),
+    target_fixture="open_page",
+)
+def survey_that_folder(
+    client: TestClient, held: Quarantine, machine: Machine, surveyed: str
+) -> OpenPage:
+    page = OpenPage(client, held, machine.path(surveyed))
+    page.survey(judged=[f"loose files in {page.root.name}", "trip"])
+    return page
+
+
+@when("I put both rows in the basket and empty it", target_fixture="receipt")
+def put_both_in_and_empty(open_page: OpenPage) -> Receipt:
+    for row in open_page.rows():
+        assert open_page.press_plus(row).status_code == 200
+    return open_page.empty()
+
+
+@then('"trip" and every loose file are in the Trash, and the link is where it was')
+def trip_and_loose_files_held(
+    open_page: OpenPage, held: Quarantine, machine: Machine, pipe: str
+) -> None:
+    at_the_top = {name for name in open_page.before if name != "." and "/" not in name}
+    lines = _lines(held)
+    assert len(lines) > 5
+    assert set(lines) == {open_page.root / name for name in at_the_top - {pipe}}
+    _moved_by_rename(open_page, lines)
+    assert os.readlink(open_page.root) == str(machine.path("Downloads"))
+
+
+@then("only the pipe stayed, and the receipt says that it is not an ordinary file")
+def only_the_pipe_stayed(open_page: OpenPage, receipt: Receipt, pipe: str) -> None:
+    assert os.listdir(open_page.root) == [pipe]
+    assert receipt.refused == [
+        f"{open_page.root / pipe} is not an ordinary file, so it stayed where it is."
+    ]
+
+
+@given(
+    parsers.parse(
+        'after that "{replaced}" is replaced by {something_else} with the same names in it'
+    ),
+    target_fixture="elsewhere",
+)
+def surveyed_folder_replaced(
+    machine: Machine, open_page: OpenPage, replaced: str, something_else: str
+) -> Path:
+    place = machine.path(replaced)
+    inner = open_page.root.relative_to(place)
+    is_folder = something_else == "a real folder"
+    assert is_folder or something_else == "a link to another folder"
+    names = [(path.name, path.is_dir()) for path in open_page.root.iterdir() if not path.is_fifo()]
+    place.rename(machine.path("as it was"))
+    in_its_place = place if is_folder else machine.path("Elsewhere")
+    elsewhere = in_its_place / inner
+    elsewhere.mkdir(parents=True)
+    for name, is_dir in names:
+        (elsewhere / name).mkdir() if is_dir else None
+        target = elsewhere / name / "tickets.txt" if is_dir else elsewhere / name
+        target.write_bytes(b"the only copy of another " + name.encode())
+    if not is_folder:
+        place.symlink_to(in_its_place)
+    return elsewhere
+
+
+@then("nothing in there moved, and the receipt says that it is no longer what the survey saw")
+def nothing_in_there_moved(
+    open_page: OpenPage, held: Quarantine, receipt: Receipt, elsewhere: Path
+) -> None:
+    now = layout(elsewhere)
+    assert {name: seen for name, seen in now.items() if name != "."} == {
+        name: seen for name, seen in open_page.before.items() if name != "."
+    }
+    assert held.held() == []
+    assert receipt.refused
+    for why in receipt.refused:
+        assert "is no longer what the survey saw" in why, receipt.refused
+    for row in (open_page.root, open_page.root / "trip"):
+        assert any(str(row) in why for why in receipt.refused), receipt.refused
+
+
+@given(
+    "I survey Downloads itself and put the whole of it in the basket, which no button does",
+    target_fixture="open_page",
+)
+def survey_and_take_all_of_it(client: TestClient, held: Quarantine, machine: Machine) -> OpenPage:
+    page = OpenPage(client, held, machine.path("Downloads"))
+    page.survey(judged=[])
+    assert page.take(page.root, taking="folder").status_code == 200
+    return page
+
+
+@given("after that it is replaced by a file")
+def surveyed_folder_became_a_file(open_page: OpenPage, machine: Machine) -> None:
+    open_page.root.rename(machine.path("moved away"))
+    open_page.root.write_bytes(b"the only copy of a letter")
+
+
+@then("that file never moved, and the receipt says that it is no longer what the survey saw")
+def that_file_never_moved(open_page: OpenPage, held: Quarantine, receipt: Receipt) -> None:
+    assert open_page.root.read_bytes() == b"the only copy of a letter"
+    assert held.held() == []
+    _says_in_words(receipt, f"{open_page.root} is no longer what the survey saw")
+
+
 # ------------------------------------------------ killed, or two at the same time ----
 
 

@@ -46,6 +46,16 @@ class ScanNode(BaseModel):
     than any size does, and it costs nothing — it is one field on a stat call the
     walk already makes."""
 
+    led_to: Path | None = None
+    """Where the surveyed folder really was, with every link in its path followed.
+
+    None for everything below it, because the survey follows no link there. Kept to
+    notice later that the same path leads elsewhere."""
+
+    special_type: int | None = None
+    """The file type bits of a pipe, a socket or a device. None for a folder and for an
+    ordinary file. Kept to tell it from a file that became one after the survey."""
+
     unreadable: bool = False
     """True when the OS refused to let us look inside. Not an error — a state the
     UI renders as a card with a grant button."""

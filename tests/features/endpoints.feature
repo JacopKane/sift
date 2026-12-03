@@ -40,6 +40,22 @@ Feature: What the browser can do
     When I take the whole folder "old-site", as the button on an Ask answer does
     Then the whole of "old-site" is in the basket
 
+  Scenario Outline: A tab from before the last survey does not take more than it shows
+    Given a project "app" with <what is in it>
+    And a tab that shows the row "<row>", which leaves "<kept>" alone
+    And "<kept>" is moved away, a second tab surveys and shows "<newer row>", and "<kept>" comes back
+    When I press + on that row in the first tab
+    Then sift answers that the row is out of date and to survey again
+    And the basket is still empty, and nothing in "app" moved
+    When the second tab surveys once more, and I press + in the first tab again
+    Then that row is in the basket, and emptying it leaves "<kept>" where it is
+
+    Examples:
+      | what is in it        | row                | kept             | newer row       |
+      | one big film         | the rest of app    | holiday/film.iso | app             |
+      | two big films        | the rest of app    | holiday/film.iso | the rest of app |
+      | its own node_modules | loose files in app | node_modules     | app             |
+
   Scenario: The browser can ask for duplicates
     Given a file "Downloads/report.pdf" holding "quarterly numbers"
     And a file "Archive/report-final.pdf" holding "quarterly numbers"

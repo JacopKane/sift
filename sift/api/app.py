@@ -71,6 +71,9 @@ class Basketed(BaseModel):
     size_bytes: int | None = None
     """What the page shows next to the row, to tell the row from an older one."""
 
+    excluding: list[Path] | None = None
+    """What the row on the page leaves alone, for the same reason."""
+
 
 class Dropped(BaseModel):
     """A folder the browser walked itself.
@@ -244,7 +247,7 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
         try:
             if request.taking == "row":
                 plan = surveys.plans.get(str(Path(request.root).expanduser()))
-                basket.add(item_for_row(tree, plan, path, request.size_bytes))
+                basket.add(item_for_row(tree, plan, path, request.size_bytes, request.excluding))
             elif request.taking == "folder":
                 basket.add(item_for(tree, path))
             else:
