@@ -204,22 +204,32 @@
 	// Nothing is refused, so there is nothing to confirm here. The Trash panel is
 	// the confirmation: what you picked is listed, coloured by what it costs, and
 	// emptying is a separate press with a countdown you can cancel.
-	async function addToBasket(path: string, taking: Taking): Promise<void> {
+	function addToBasket(path: string, taking: Taking): Promise<void> {
 		// Sent along, so a row that this page shows as it used to be is not taken as
 		// what it has become since.
 		const row = [...(plan?.proposals ?? []), ...(plan?.irreplaceable ?? [])].find((item) =>
 			item.paths.includes(path)
 		);
+		const picked = JSON.stringify({
+			root: surveyedRoot,
+			path,
+			taking,
+			size_bytes: row?.size_bytes,
+			excluding: row?.excluding
+		});
+		// One at a time. Each answer is the whole basket, so an older one that came last
+		// would show fewer things than sift holds, and Empty would be refused.
+		adding = adding.catch(() => {}).then(() => putInBasket(picked));
+		return adding;
+	}
+
+	let adding: Promise<void> = Promise.resolve();
+
+	async function putInBasket(picked: string): Promise<void> {
 		const res = await fetch('/api/basket', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				root: surveyedRoot,
-				path,
-				taking,
-				size_bytes: row?.size_bytes,
-				excluding: row?.excluding
-			})
+			body: picked
 		});
 		const body = await res.json();
 		if (!res.ok) {
@@ -233,12 +243,32 @@
 	}
 
 	async function emptyBasket() {
+		// All tabs share one basket, so sift is told what this one shows.
+		const shown = basket.items.map(({ path, size_bytes, excluding }) => ({
+			path,
+			size_bytes,
+			excluding
+		}));
 		const res = await fetch(`/api/basket/empty?root=${encodeURIComponent(surveyedRoot ?? '')}`, {
-			method: 'POST'
-		});
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ shown })
+		}).catch(() => null);
+		if (!res || res.status >= 500) {
+			status = 'emptying did not finish';
+			problem =
+				'Emptying did not finish, so some things may be in the Trash already. The terminal sift runs in may say why.';
+			return;
+		}
 		const body = await res.json();
 		if (!res.ok) {
-			problem = body.detail ?? 'Nothing moved. Sift could not reach those files.';
+			status = 'nothing moved';
+			problem =
+				typeof body.detail === 'string'
+					? body.detail
+					: 'Sift could not read the request, so nothing moved. Load the page again.';
+			// Not tried again by itself, because nobody has looked at this basket yet.
+			if (body.basket) basket = body.basket;
 			return;
 		}
 		// What moved has to leave the page with it, or a delete that worked reads
