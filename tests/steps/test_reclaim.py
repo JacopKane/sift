@@ -7,6 +7,7 @@ passes, the bytes actually moved and actually came back.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import platform
 import shutil
@@ -17,9 +18,10 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Thread
-from typing import IO, Any
+from threading import Thread, Timer
+from typing import Any
 
 import httpx2
 import pytest
@@ -35,6 +37,7 @@ from tests.older_sift.quarantine import Reclaimed as OlderReclaimed
 from tests.steps.conftest import (
     SIFTS_OWN,
     OpenPage,
+    busy_with,
     layout,
     only_on_a_mac,
     quarantine_is_empty,
@@ -1019,9 +1022,8 @@ def all_back_and_no_line(first_sift: SiftOfItsOwn, held: Quarantine) -> None:
 
 
 @given("another sift is busy with the record", target_fixture="busy")
-def another_sift_is_busy(held: Quarantine) -> Iterator[IO[str]]:
-    with open(held.lock_path, "a") as busy:
-        fcntl.flock(busy, fcntl.LOCK_EX)
+def another_sift_is_busy(held: Quarantine) -> Iterator[int]:
+    with busy_with(held) as busy:
         yield busy
 
 
@@ -1029,7 +1031,7 @@ def another_sift_is_busy(held: Quarantine) -> Iterator[IO[str]]:
     parsers.parse('a sift empties "Library/Caches", another one {does}, and both have to wait'),
     target_fixture="both_things",
 )
-def two_sifts_wait(machine: Machine, held: Quarantine, busy: IO[str], does: str) -> list[Path]:
+def two_sifts_wait(machine: Machine, held: Quarantine, busy: int, does: str) -> list[Path]:
     caches, node_modules = (
         machine.path(name) for name in ("Library/Caches", "Sites/client-app/node_modules")
     )
@@ -1057,6 +1059,64 @@ def both_are_somewhere(both_things: list[Path], held: Quarantine) -> None:
     assert [thing for thing in both_things if not thing.exists()] == [
         thing for thing in both_things if thing in with_a_line
     ]
+
+
+@dataclass
+class SiftThatReads:
+    """A sift that empties one thing, and reads the older record until we say what is in it."""
+
+    emptying: Thread
+    older_record: int
+
+
+@given(
+    'a sift that is emptying "Library/Caches", and is still reading the record of an older sift',
+    target_fixture="first",
+)
+def a_sift_that_reads(machine: Machine, held: Quarantine) -> Iterator[SiftThatReads]:
+    # It reads that with its lock held, and a pipe keeps it there until somebody writes.
+    os.mkfifo(held.older_record_path)
+    emptying = Thread(target=held.reclaim, args=[machine.path("Library/Caches")], daemon=True)
+    emptying.start()
+    older_record = None
+    while older_record is None:
+        assert emptying.is_alive(), "it did not read the older record"
+        with suppress(OSError):  # Nobody reads it yet.
+            older_record = os.open(held.older_record_path, os.O_WRONLY | os.O_NONBLOCK)
+    yield SiftThatReads(emptying, older_record)
+    emptying.join(timeout=10)
+
+
+@when(
+    "every file beside the record is deleted, and a second sift starts to empty node_modules",
+    target_fixture="second_emptying",
+)
+def second_sift_without_the_files(machine: Machine, held: Quarantine) -> Thread:
+    for beside in held.record_path.parent.iterdir():
+        if beside != held.record_path and not beside.is_dir():
+            beside.unlink()
+    node_modules = machine.path("Sites/client-app/node_modules")
+    second = Thread(target=Quarantine(held.root).reclaim, args=[node_modules], daemon=True)
+    second.start()
+    return second
+
+
+@then("the second one waits until the first one is done")
+def second_one_waits(first: SiftThatReads, second_emptying: Thread) -> None:
+    second_emptying.join(timeout=0.3)
+    waited = second_emptying.is_alive()
+    os.write(first.older_record, b"[]")
+    os.close(first.older_record)
+    first.emptying.join(timeout=10)
+    second_emptying.join(timeout=10)
+    assert waited, "it did not wait"
+
+
+@then("both things are in the Trash, each with its line")
+def both_are_in_the_trash(machine: Machine, held: Quarantine) -> None:
+    both = {machine.path("Library/Caches"), machine.path("Sites/client-app/node_modules")}
+    assert {line.original for line in held.held() if line.held_at.exists()} == both
+    assert not any(thing.exists() for thing in both)
 
 
 # ------------------------------------------------------ the record of an older sift ----
@@ -1193,6 +1253,55 @@ def undo_says_older_is_broken(
     undone: Receipt, older: OlderQuarantine, left_by_older: bytes
 ) -> None:
     receipt_says_older_is_broken(undone, older, left_by_older)
+
+
+@given("the older record is half written for a moment", target_fixture="whole_record")
+def half_written_for_a_moment(older: OlderQuarantine) -> Iterator[bytes]:
+    whole = older.manifest_path.read_bytes()
+    older.manifest_path.write_bytes(whole[:40])
+    rest = Timer(0.1, older.manifest_path.write_bytes, [whole])
+    rest.start()
+    yield whole
+    rest.join()
+
+
+@given("the older record is half written for as long as sift looks", target_fixture="whole_record")
+def half_written(older: OlderQuarantine) -> bytes:
+    whole = older.manifest_path.read_bytes()
+    older.manifest_path.write_bytes(whole[:40])
+    return whole
+
+
+@then("the receipt says nothing about the older record")
+def says_nothing_about_the_record(second: Second) -> None:
+    assert second.about_the_record == []
+
+
+@then("the receipt says that the older record could not be read")
+def says_older_could_not_be_read(second: Second, older: OlderQuarantine) -> None:
+    (why,) = second.about_the_record
+    assert f"{older.manifest_path} could not be read" in why
+
+
+@when("the older record is whole again, and the older sift undoes what is in it")
+def older_undoes_a_whole_record(older: OlderQuarantine, whole_record: bytes) -> None:
+    older.manifest_path.write_bytes(whole_record)
+    older.undo()
+
+
+@given(
+    'after that the clock was set back a day, and I emptied all of "client-app"',
+    target_fixture="second",
+)
+def emptied_outer_a_day_earlier(
+    machine: Machine, held: Quarantine, project_before: dict[str, Any]
+) -> Second:
+    # What the record looks like then, because no test may set the clock of this Mac.
+    lines = json.loads(held.record_path.read_bytes())
+    for line in lines:
+        line["at"] = (datetime.fromisoformat(line["at"]) + timedelta(days=1)).isoformat()
+    held.record_path.write_text(json.dumps(lines))
+    return emptied_outer(machine, held, project_before)
 
 
 @given(
@@ -1385,15 +1494,16 @@ class Second:
     path: Path
     before: dict[str, Any]
     held_at: Path
+    about_the_record: list[str] = field(default_factory=list)
 
 
 @when(parsers.re("I empty (?P<name>the (?!basket).*)"), target_fixture="second")
 def empty_the_second(machine: Machine, held: Quarantine, name: str) -> Second:
     path, part = _thing(machine, name)
     before = layout(path)
-    moved = held.reclaim(path, part=part).moved
-    assert len(moved) == (2 if part else 1)
-    return Second(path, before, moved[0].held_at)
+    receipt = held.reclaim(path, part=part)
+    assert len(receipt.moved) == (2 if part else 1)
+    return Second(path, before, receipt.moved[0].held_at, receipt.about_the_record)
 
 
 @then("it gets a new name in the Trash")
@@ -1543,7 +1653,7 @@ class SinceThen:
     old: dict[str, Any]
     held_at: Path
     made: dict[str, Any] = field(default_factory=dict)
-    empty_folder_stays: bool = False
+    empty_folder: tuple[Any, ...] = ()
 
 
 @given(
@@ -1574,8 +1684,8 @@ def an_empty_one(since_then: SinceThen) -> None:
 
 @given("since then an empty one was made, and the old one was locked")
 def an_empty_one_and_a_lock(since_then: SinceThen) -> Iterator[None]:
-    since_then.place.mkdir()
-    since_then.empty_folder_stays = True
+    _make_tagged_folder(since_then.place)
+    since_then.empty_folder = _all_about(since_then.place)
     run("chflags", "uchg", since_then.held_at)
     yield
     run("chflags", "nouchg", since_then.held_at)
@@ -1598,6 +1708,15 @@ def a_file_there(since_then: SinceThen) -> None:
 def a_link_to_nowhere_there(since_then: SinceThen) -> None:
     since_then.place.symlink_to("nowhere")
     since_then.made = layout(since_then.place)
+
+
+@given("since then a file called client-app took its folder's place")
+def a_file_for_the_folder(since_then: SinceThen) -> Iterator[None]:
+    folder = since_then.place.parent
+    folder.rename(folder.with_name("put aside"))
+    folder.write_text("a file")
+    yield
+    assert folder.read_text() == "a file"
 
 
 @given(parsers.parse("since then nobody may {do_what}"))
@@ -1644,13 +1763,27 @@ def old_one_is(
     assert (it.place in _lines(held)) == (line == "kept")
 
 
-@then("nothing that was made there since then is lost, except an empty folder that made room")
+@then("no file or link that was made there since then is lost")
 def nothing_made_since_is_lost(since_then: SinceThen) -> None:
     if since_then.made:
         assert layout(since_then.place) == since_then.made
-    if since_then.empty_folder_stays:
-        # It is made again, so only its place and what is in it can be the same.
-        assert list(since_then.place.iterdir()) == []
+
+
+@then("an empty folder that did not make room is as it was made")
+def empty_folder_is_as_made(since_then: SinceThen) -> None:
+    if since_then.empty_folder:
+        assert _all_about(since_then.place) == since_then.empty_folder
+
+
+def _make_tagged_folder(place: Path) -> None:
+    place.mkdir(mode=0o700)
+    run("xattr", "-w", "com.apple.metadata:_kMDItemUserTags", "Red", place)
+
+
+def _all_about(place: Path) -> tuple[Any, ...]:
+    """What is there, who may look into it, and its Finder tag."""
+    tag = subprocess.run(["xattr", "-l", place], check=True, capture_output=True).stdout
+    return layout(place), place.stat().st_mode, tag
 
 
 WORDS = {
@@ -1736,6 +1869,12 @@ def thing_is_still_in_the_trash(moved_away: SinceThen, held: Quarantine, undone:
     assert _lines(held) == {moved_away.place: moved_away.held_at}
     (why,) = _reasons_for(undone, moved_away.place)
     assert "stayed in the Trash" in why and str(moved_away.place.parent) in why
+
+
+@then("the thing is still in the Trash with its line, because something is in its place")
+def thing_is_still_there_because(moved_away: SinceThen, held: Quarantine, undone: Receipt) -> None:
+    thing_is_still_in_the_trash(moved_away, held, undone)
+    assert undone.refused == [f"{moved_away.place} {WORDS['that something is in its place']}"]
 
 
 @when(
@@ -1951,6 +2090,8 @@ def project_before(machine: Machine) -> dict[str, Any]:
 def emptied_inner(
     machine: Machine, held: Quarantine, project_before: dict[str, Any], inner: str, and_then: str
 ) -> Reclaimed:
+    if "Client-App" in inner:
+        only_on_a_mac("elsewhere that is another folder than client-app")
     (moved,) = held.reclaim(machine.path(inner)).moved
     if and_then:
         moved.held_at.rename(moved.original)
@@ -1992,6 +2133,49 @@ def old_one_is_back(second: Second, held: Quarantine, undone: Receipt) -> None:
     assert undone.refused == undone.gone == []
     assert layout(second.path) == second.before
     assert held.held() == []
+
+
+@given(
+    "after that a folder with a Finder tag was made in its place, with nothing in it",
+    target_fixture="tagged",
+)
+def tagged_folder_in_its_place(moved_away: SinceThen) -> tuple[Any, ...]:
+    _make_tagged_folder(moved_away.place)
+    return _all_about(moved_away.place)
+
+
+@then("that folder is as it was made")
+def tagged_folder_is_as_made(moved_away: SinceThen, tagged: tuple[Any, ...]) -> None:
+    assert _all_about(moved_away.place) == tagged
+
+
+@when("that folder is put aside, and I undo", target_fixture="undone")
+def tagged_folder_put_aside(moved_away: SinceThen, held: Quarantine) -> Receipt:
+    moved_away.place.rename(moved_away.place.with_name("put aside"))
+    return held.undo()
+
+
+@given(
+    'a private folder "Documents/letters", and I emptied "drafts" out of it',
+    target_fixture="drafts",
+)
+def drafts_out_of_a_private_folder(machine: Machine, held: Quarantine) -> Reclaimed:
+    drafts = machine.path("Documents/letters/drafts")
+    drafts.mkdir(parents=True)
+    drafts.parent.chmod(0o700)
+    (moved,) = held.reclaim(drafts).moved
+    return moved
+
+
+@given("after that the private folder was deleted")
+def private_folder_was_deleted(drafts: Reclaimed) -> None:
+    drafts.original.parent.rmdir()
+
+
+@then('"drafts" is back, and still nobody else may look into "letters"')
+def drafts_are_back_in_private(drafts: Reclaimed, undone: Receipt) -> None:
+    assert undone.refused == undone.gone == [] and drafts.original.is_dir()
+    assert stat.S_IMODE(drafts.original.parent.stat().st_mode) == 0o700
 
 
 @given(

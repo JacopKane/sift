@@ -131,8 +131,8 @@ flowchart TD
 ```
 
 - **sift does not delete your files.** It renames them into the Trash. You get the space back when you empty the Trash in Finder.
-- **No verdict refuses you.** It is your disk. sift says no when it can't move something safely, when the page is out of date, or when a file or folder has become something else, such as a link. When something does not move or come back, sift says why.
-- **sift does not check for edits.** A file you changed after the survey goes along. A whole folder goes with the new files in it.
+- **No verdict refuses you.** It is your disk. sift says no when it can't move something safely, when the page is out of date, or when a file or folder has become another kind of thing, such as a link. When something does not move or come back, sift says why.
+- **sift does not check for edits.** A file you changed after the survey goes along, and so does a different file or folder with the same name. A whole folder goes with the new files in it.
 - **Undo is sift's own, not the Finder's.** Things get names such as `0000-photos` in the Trash. Use Undo in sift and not Put Back in Finder. Keep the `~/.sift` folder, because Undo needs the record in it.
 - **Undo does not overwrite.** If something new is in the old place, the old copy stays in the Trash. Only an empty folder makes room for a folder.
 - **The record is yours.** It is in `~/.sift/record.json` and says what moved, from where and with which verdict.

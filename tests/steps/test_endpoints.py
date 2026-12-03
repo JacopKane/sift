@@ -24,6 +24,7 @@ from sift.quarantine import Quarantine
 from tests.machine import KB, Machine
 from tests.steps.conftest import (
     OpenPage,
+    busy_with,
     layout,
     only_on_a_mac,
     run,
@@ -626,9 +627,8 @@ def empty_while_the_second_adds(
     tabs: tuple[OpenPage, OpenPage], held: Quarantine, machine: Machine, relpath: str
 ) -> None:
     OpenPage(tabs[1].client, held, machine.root).survey(judged=[])
-    with ThreadPoolExecutor() as pool, open(held.lock_path, "a") as lock:
-        # What a second sift does. The emptying has read the basket, and waits for this.
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with ThreadPoolExecutor() as pool, busy_with(held) as lock:
+        # The emptying has read the basket, and waits for this.
         emptying = pool.submit(tabs[0].empty)
         time.sleep(0.5)
         assert not emptying.done()
