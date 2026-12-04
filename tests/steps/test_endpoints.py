@@ -31,7 +31,7 @@ SENT = ("Host", "Origin", "Sec-Fetch-Site")
 
 
 @pytest.fixture
-def client(machine: Machine) -> Iterator[TestClient]:
+def client(machine: Machine, beside: Path) -> Iterator[TestClient]:
     # Entered as a context manager so every request in a scenario shares one
     # event loop, exactly as they would in the running app. A TestClient used
     # without this gives each request a loop of its own, which would hide the
@@ -39,7 +39,7 @@ def client(machine: Machine) -> Iterator[TestClient]:
     with TestClient(
         create_app(
             home=machine.root,
-            quarantine=machine.root.parent / f"quarantine-{machine.root.name}",
+            quarantine=beside,
         ),
         base_url=THIS_COMPUTER,
     ) as client:

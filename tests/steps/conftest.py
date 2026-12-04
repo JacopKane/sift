@@ -122,12 +122,16 @@ def the_machine_has_been_surveyed(machine: Machine) -> ScanNode:
 
 
 @pytest.fixture
-def held(machine: Machine) -> Quarantine:
-    # Beside the machine rather than inside it, so quarantined bytes never appear
-    # in a later survey of the same tree — but named after this machine, because
-    # tmp_path.parent is shared across the whole run and a plain "quarantine"
-    # there accumulates every scenario's moves.
-    beside = machine.root.parent / f"quarantine-{machine.root.name}"
+def beside(machine: Machine, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # Beside the machine, not inside it, so a later survey of the same tree
+    # never sees quarantined bytes. pytest makes the folder fresh, because the
+    # name of a passed scenario's tmp_path can come back for the next scenario,
+    # which would then find the old moves here.
+    return tmp_path_factory.mktemp(f"quarantine-{machine.root.name}")
+
+
+@pytest.fixture
+def held(machine: Machine, beside: Path) -> Quarantine:
     trash = machine.path(".Trash")
     if trash.exists():
         # A scenario that gave this machine a Trash means that one. The record
