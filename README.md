@@ -157,7 +157,7 @@ What has no arrow stays on your Mac. sift never sends file contents to the model
 - **To run without a model**, run `export SIFT_PROVIDER=none` before you start sift. No provider has that name, so nothing is sent. The terminal says "no key for none", and a survey still shows what the rules know. If something is left, the page says that the model could not be reached. Ask says that the model could not answer.
 - **LangSmith** gets the same names, paths and words if its tracing is on in your environment.
 
-sift answers only on `127.0.0.1`, but it does not check who asks. While it runs, other programs on your Mac, and perhaps a website open in your browser, can ask it to survey or move things, so press Ctrl-C when you are done.
+sift answers only on `127.0.0.1`, and only its own page may use it. A website open in your browser cannot make it survey or move things, and cannot show it in a hidden frame. Other programs on your Mac still can, so press Ctrl-C when you are done. A link to sift with a folder in it, such as `/?root=/`, still opens the page, and the page then surveys that folder and may ask the model.
 
 ## What it costs
 
