@@ -208,6 +208,91 @@ def says_what_went_unjudged(demo: Machine, browser_page: BrowserPage) -> None:
     assert why[1].startswith("sift has no key for "), f"the reason given is {why[1]!r}"
 
 
+# ---------------------------------------------------- emptying and undoing ----
+
+EMPTIED = 30_000
+"""Milliseconds for an emptying, which starts after a count of five seconds."""
+
+
+@pytest.fixture
+def requests_sent(browser_page: BrowserPage) -> list[str]:
+    """Method and address of each request the page sends after the first step that asks."""
+    sent: list[str] = []
+    browser_page.on("request", lambda request: sent.append(f"{request.method} {request.url}"))
+    return sent
+
+
+def status_line(browser_page: BrowserPage, starts_with: str) -> Locator:
+    return browser_page.get_by_role("status").filter(
+        has_text=re.compile(f"^{re.escape(starts_with)}")
+    )
+
+
+@when(parsers.parse('I put "{label}" in the Trash panel and empty it'), target_fixture="emptied")
+def put_in_and_empty(demo: Machine, browser_page: BrowserPage, label: str) -> Path:
+    """The folder that left. A row from a rule holds several, and one press takes one."""
+    there = [folder for folder in demo.path("Downloads").glob(f"*/{label}") if folder.is_dir()]
+    assert len(there) > 1, "the row should hold more than one folder, as on a real Mac"
+    browser_page.get_by_role("button", name=f"Add {label} to the Trash").click()
+    browser_page.get_by_role("button", name=re.compile("^Empty")).click()
+    expect(status_line(browser_page, "moved ")).to_be_visible(timeout=EMPTIED)
+    gone = [folder for folder in there if not folder.exists()]
+    assert len(gone) == 1, f"left: {gone}"
+    return gone[0]
+
+
+@when(parsers.parse('something new stands where that "{name}" was'))
+def something_new_in_its_place(emptied: Path, name: str) -> None:
+    assert emptied.name == name
+    emptied.mkdir()
+    (emptied / "new.txt").write_text("made after the emptying")
+
+
+@when("I press Undo")
+def press_undo(browser_page: BrowserPage) -> None:
+    browser_page.get_by_role("button", name="Undo the last emptying").click()
+
+
+@then(
+    parsers.parse(
+        'the page says that "{name}" stayed in the Trash, because something is in its place'
+    )
+)
+def says_why_it_stayed(browser_page: BrowserPage, emptied: Path, name: str) -> None:
+    assert emptied.name == name
+    expect(browser_page.get_by_role("alert")).to_contain_text(
+        f"{emptied} stayed in the Trash, because something is in its place."
+    )
+
+
+@when('I move the new one aside, and press "Try again" beside that reason')
+def move_aside_and_try_again(
+    emptied: Path, browser_page: BrowserPage, requests_sent: list[str]
+) -> None:
+    assert (emptied / "new.txt").is_file()
+    emptied.rename(emptied.with_name(f"{emptied.name}-new"))
+    browser_page.get_by_role("alert").get_by_role("button", name="Try again").click()
+
+
+@then(parsers.parse('that "{name}" is back where it was, and the page did not survey again'))
+def back_without_a_survey(
+    demo: Machine,
+    browser_page: BrowserPage,
+    requests_sent: list[str],
+    emptied: Path,
+    name: str,
+) -> None:
+    assert emptied.name == name
+    expect(status_line(browser_page, "put 1 back")).to_be_visible()
+    expect(browser_page.get_by_role("alert")).to_have_count(0)
+    files = [demo.path(file) for file in demo.files if demo.path(file).is_relative_to(emptied)]
+    assert files
+    assert all(file.is_file() for file in files)
+    assert [sent for sent in requests_sent if "/api/" in sent] == [
+        f"POST {browser_page.url}api/undo"
+    ]
+
+
 # ---------------------------------------------------------------- recording ----
 
 

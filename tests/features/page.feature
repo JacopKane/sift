@@ -13,6 +13,18 @@ Feature: The page in the browser
     And the page says how many things went unjudged, and why
 
   @browser
+  Scenario: "Try again" beside what Undo said runs Undo again, and does not survey
+    Given the demo machine has Downloads and Desktop but no Pictures, and there is no model key
+    When I open sift
+    And I pick Downloads, which holds the project "old-site"
+    And I put "node_modules" in the Trash panel and empty it
+    And something new stands where that "node_modules" was
+    And I press Undo
+    Then the page says that "node_modules" stayed in the Trash, because something is in its place
+    When I move the new one aside, and press "Try again" beside that reason
+    Then that "node_modules" is back where it was, and the page did not survey again
+
+  @browser
   Scenario Outline: The recorder stops before the first click when something is not pretend
     Given a recording on the demo machine, but <what is wrong>
     When I start the recorder
