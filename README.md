@@ -2,21 +2,15 @@
 
 **See what fills your Mac's disk and what can be made again. Move what you don't need to the Trash, and undo it if you change your mind.** sift runs on your Mac and opens in your browser.
 
-> **Today's sift can still lose a file, and parts of this page are ahead of it.** If an app saves a file at the very moment Undo puts something back in the same place, Undo can replace that file. Try sift on files you have a copy of, and check the Trash before you empty it.
->
-> The text and pictures come from a newer build. Today's sift has no Whole folders, for example. Its Undo brings back everything in its record, not only the newest emptying.
+> **Today's sift can still lose a file.** If an app saves a file at the very moment Undo puts something back in the same place, Undo can replace that file. Try sift on files you have a copy of, and check the Trash before you empty it.
 
 ```bash
 uvx --refresh --from git+https://github.com/JacopKane/sift sift
 ```
 
-![A survey running. The map fills with folders, then the plan appears as a list of rows with a verdict and a size.](media/scan.gif)
+![A survey running. The map fills as sift reads the folders. Then the plan appears, with a notice about what went unjudged and rows with a verdict and a size.](media/scan.gif)
 
-The real survey takes longer. This film speeds up the reading of the folders and shortens the wait for the model.
-
-https://github.com/user-attachments/assets/3e3655f6-ee9a-4787-99d5-7c3ef9de2e07
-
-The video has captions and goes from the first screen to Undo, without Ask. It speeds up the reading of the folders too, and shortens the waits for the model and the duplicate search.
+This film runs in real time on a small made-up folder, without a key. A real survey takes longer.
 
 ## Start it
 
@@ -38,7 +32,7 @@ To survey a folder at once, add it to the end of the command, such as `sift ~/Pr
 
 ## The tour
 
-The pictures and films show a made-up home folder. The model in them is OpenAI's `gpt-5.4-mini`, while sift's default is Google's `gemini-3.1-flash-lite`. The picture of the notice in step 2 was taken without a key. A model can judge the same thing differently in the next survey, so some counts differ from picture to picture.
+The pictures and the film show a made-up home folder. They were taken without a key, so only the rules judge.
 
 ### 1. Choose a place
 
@@ -51,45 +45,31 @@ Pick one of these, or drop any folder on the box to look at it. Only this first 
 
 ### 2. Read the plan
 
-![The plan. The map is on the left, the rows are in the middle and the Trash panel is on the right.](media/plan.png)
+![The plan. At the top, a notice says that 20 things went unjudged because sift has no key. Below it are the Ask box and the rows. The map is on the left and the Trash panel is on the right.](media/plan.png)
 
-Each row shows a verdict, a size on disk and how long ago something in it was last opened or changed. Point at a row and press its info button to see where it is and how to get it back. When the model gave the verdict, its reason is there too.
+Each row shows a verdict, a size and how long ago something in it was last opened or changed. Point at a row and press its info button to see where it is and how to get it back. When the model gave the verdict, its reason is there too.
 
-**Suggestions** holds what rebuilds itself, by a rule or in the model's opinion, and duplicate copies once you look for them. The model can be wrong, so look before you take a row. **Everything else** starts closed. It holds what needs your decision and what can't be replaced. **Whole folders** is for taking a project or another folder in one piece, as [step 5](#5-fill-the-trash-panel-and-empty-it) shows.
+**Suggestions** holds what rebuilds itself, by a rule or in the model's opinion, and duplicate copies once you look for them. The model can be wrong, so look before you take a row. **Everything else** starts closed. It holds what needs your decision and what can't be replaced.
 
-![A notice above the plan that says how many things went unjudged and why.](media/not-judged.png)
-
-If the model does not answer, or there is no key, you keep the survey and what the rules found. What nobody judged gets no row of its own. Without a key, the list has rows only for what the rules know, for duplicates and for whole folders. A whole folder also takes what nobody judged in it. You can survey again for the rest.
+If the model does not answer, or there is no key, you keep the survey and what the rules found. A notice above the list says how many things went unjudged and why. What nobody judged gets no row of its own. Without a key, the list has rows only for what the rules know and for duplicates. You can survey again for the rest.
 
 ### 3. Ask in plain words
-
-![Someone types a request to delete the screenshots on the desktop. The model lists five screenshots and says why. Add all 5 puts them in the Trash panel.](media/ask.gif)
 
 Type *"delete the screenshots on my desktop"*. The model looks through the survey and lists matching files, with its reason. Nothing moves yet. You add one file or all of them to the Trash panel. Ask needs a model.
 
 ### 4. Find duplicates
 
-![A stack of identical files, opened to show the one that is kept and its copies.](media/duplicates.png)
-
 Press **Also look for duplicates**. sift compares the contents of files with the same length, on your Mac. It marks the oldest file to keep and offers the copies. Nothing stops you from also taking the kept file, alone or with its folder, so check the Trash panel before you press **Empty**.
 
 ### 5. Fill the Trash panel and empty it
 
-![Two rows go into the Trash panel. Empty counts down and is cancelled once. The second time, the rows leave the list and the map.](media/basket.gif)
-
 Press **+** on a row or drag it to the panel. **Empty** counts down five seconds, and you can cancel. Then what can move goes to the macOS Trash.
 
-![The group Whole folders, with a + on each row. recipe-app is taken. In the Trash panel it has a ?, and under it are the sizes and names of what rebuilds itself, what can't be replaced and what is not yet judged.](media/whole-folder.png)
-
-Under **Whole folders**, one **+** takes a project with everything in it. Most other folders that the list shows in pieces are there too.
-
-You see what you picked. The panel shows the verdict of everything you pick, and the record keeps it. A whole folder with mixed verdicts gets a **?** and a list of its parts by verdict, with sizes and the names of the biggest. Everything in the folder goes along, even what was added after the survey.
+The panel shows the verdict of everything you pick, and the record keeps it.
 
 ### 6. Undo
 
-![Undo says what it brings back, then the two rows return to the list and the map.](media/undo.gif)
-
-Above the buttons, sift says what the next Undo brings back. Each press puts back one emptying, the newest one from which something can still come back. Undo still works after you restart sift.
+Undo puts back everything in the record that can still come back, newest first. What can't go back stays in the Trash and in the record, so a later Undo can try again. Undo still works after you restart sift.
 
 ## The verdicts
 
@@ -132,7 +112,7 @@ flowchart TD
 
 - **sift does not delete your files.** It renames them into the Trash. You get the space back when you empty the Trash in Finder.
 - **No verdict refuses you.** It is your disk. sift says no when it can't move something safely, when the page is out of date, or when a file or folder has become another kind of thing, such as a link. When something does not move or come back, sift says why.
-- **sift does not check for edits.** A file you changed after the survey goes along, and so does a different file or folder with the same name. A whole folder goes with the new files in it.
+- **sift does not check for edits.** A file you changed after the survey goes along, and so does a different file or folder with the same name.
 - **Undo is sift's own, not the Finder's.** Things get names such as `0000-photos` in the Trash. Use Undo in sift and not Put Back in Finder. Keep the `~/.sift` folder, because Undo needs the record in it.
 - **Undo does not overwrite.** If something new is in the old place, the old copy stays in the Trash. Only an empty folder makes room for a folder.
 - **The record is yours.** It is in `~/.sift/record.json` and says what moved, from where and with which verdict.
