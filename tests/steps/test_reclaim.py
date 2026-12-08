@@ -30,7 +30,15 @@ from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
 from sift.models import ScanNode, Verdict
-from sift.quarantine import Part, Quarantine, Receipt, Reclaimed, Wanted, native_bin
+from sift.quarantine import (
+    Part,
+    Quarantine,
+    Receipt,
+    Reclaimed,
+    Wanted,
+    native_bin,
+    size_of,
+)
 from sift.survey import survey
 from tests.machine import KB, LOCKED, Machine
 from tests.older_sift.quarantine import Quarantine as OlderQuarantine
@@ -44,6 +52,7 @@ from tests.steps.conftest import (
     quarantine_is_empty,
     run,
     small_enough_to_be_loose,
+    until_they_wait,
 )
 
 scenarios("reclaim.feature")
@@ -1032,34 +1041,38 @@ def another_sift_is_busy(held: Quarantine) -> Iterator[int]:
     parsers.parse('a sift empties "Library/Caches", another one {does}, and both have to wait'),
     target_fixture="both_things",
 )
-def two_sifts_wait(machine: Machine, held: Quarantine, busy: int, does: str) -> list[Path]:
+def two_sifts_wait(
+    machine: Machine, held: Quarantine, busy: int, does: str
+) -> tuple[list[Path], set[Path]]:
+    """Both things, and those that must be in the Trash, going by the answers of both sifts."""
     caches, node_modules = (
         machine.path(name) for name in ("Library/Caches", "Sites/client-app/node_modules")
     )
     other = Quarantine(held.root)
-    both = [
-        Thread(target=Quarantine(held.root).reclaim, args=[caches]),
-        Thread(target=other.reclaim, args=[node_modules])
-        if does == "empties node_modules"
-        else Thread(target=other.undo),
-    ]
-    for sift in both:
-        sift.start()
-        # Long enough to get as far as it can, so that they also wait in this order.
-        time.sleep(0.2)
+    # No with block. After a failure it would wait for threads that wait for the lock.
+    pool = ThreadPoolExecutor()
+    first = pool.submit(Quarantine(held.root).reclaim, caches)
+    # One after the other, so that they also wait in this order.
+    until_they_wait(Quarantine._nobody_else, first)
+    undoes = does == "undoes"
+    second = pool.submit(other.undo) if undoes else pool.submit(other.reclaim, node_modules)
+    until_they_wait(Quarantine._nobody_else, first, second)
     assert caches.exists() and node_modules.exists(), "they did not wait"
     fcntl.flock(busy, fcntl.LOCK_UN)
-    for sift in both:
-        sift.join()
-    return [caches, node_modules]
+    (emptied,) = first.result(timeout=10).moved
+    moved = {line.original for line in second.result(timeout=10).moved}
+    assert emptied.original == caches
+    if undoes:
+        return [caches, node_modules], {caches} - moved
+    assert moved == {node_modules}
+    return [caches, node_modules], {caches, node_modules}
 
 
 @then("both things are in their old place, or in the Trash with their line")
-def both_are_somewhere(both_things: list[Path], held: Quarantine) -> None:
-    with_a_line = {line.original for line in held.held() if line.held_at.exists()}
-    assert [thing for thing in both_things if not thing.exists()] == [
-        thing for thing in both_things if thing in with_a_line
-    ]
+def both_are_somewhere(both_things: tuple[list[Path], set[Path]], held: Quarantine) -> None:
+    things, in_the_trash = both_things
+    assert {line.original for line in held.held() if line.held_at.exists()} == in_the_trash
+    assert {thing for thing in things if not thing.exists()} == in_the_trash
 
 
 @dataclass
@@ -1267,20 +1280,19 @@ def replaced_while_it_waits(
     sifts_own = machine.path(".sift")
     waiting = Quarantine(held.root, record=sifts_own / "record.json")
     node_modules = machine.path("Sites/client-app/node_modules")
-    with ThreadPoolExecutor() as pool:
-        work = (
-            pool.submit(waiting.undo)
-            if does == "undoes"
-            else pool.submit(waiting.reclaim, node_modules)
-        )
-        time.sleep(0.2)
-        assert not work.done(), "it did not wait"
-        sifts_own.rename(machine.path("sift-before"))
-        newer = Quarantine(held.root, record=sifts_own / "record.json")
-        assert newer.reclaim(machine.path("Sites/old-project/target")).moved
-        before = layout(machine.root)
-        fcntl.flock(busy, fcntl.LOCK_UN)
-        return work.result(timeout=10), before, layout(machine.root)
+    pool = ThreadPoolExecutor()
+    work = (
+        pool.submit(waiting.undo)
+        if does == "undoes"
+        else pool.submit(waiting.reclaim, node_modules)
+    )
+    until_they_wait(Quarantine._nobody_else, work)
+    sifts_own.rename(machine.path("sift-before"))
+    newer = Quarantine(held.root, record=sifts_own / "record.json")
+    assert newer.reclaim(machine.path("Sites/old-project/target")).moved
+    before = layout(machine.root)
+    fcntl.flock(busy, fcntl.LOCK_UN)
+    return work.result(timeout=10), before, layout(machine.root)
 
 
 @given(
@@ -1514,19 +1526,22 @@ def emptied_outer_a_day_earlier(
     'I reclaimed "Sites/old-project/target", and after that sift\'s record was damaged',
     target_fixture="damaged",
 )
-def own_record_is_damaged(machine: Machine, held: Quarantine) -> Path:
+def own_record_is_damaged(machine: Machine, held: Quarantine) -> tuple[Path, bytes]:
     assert held.reclaim(machine.path("Sites/old-project/target")).moved
     record = held.root / "record.json"
     record.write_bytes(record.read_bytes()[:40])
-    return record
+    return record, record.read_bytes()
 
 
 @then("both answers say that the record could not be read, and it is as the damage left it")
-def both_say_it_could_not_be_read(receipt: Receipt, undone: Receipt, damaged: Path) -> None:
+def both_say_it_could_not_be_read(
+    receipt: Receipt, undone: Receipt, damaged: tuple[Path, bytes]
+) -> None:
     for answer in (receipt, undone):
         assert answer.moved == []
         assert "record" in answer.refused[0] and "could not be read" in answer.refused[0]
-    assert len(damaged.read_bytes()) == 40
+    record, as_the_damage_left_it = damaged
+    assert record.read_bytes() == as_the_damage_left_it
 
 
 # ------------------------------------------------------------------ the rest ----
@@ -1860,6 +1875,8 @@ class SinceThen:
     held_at: Path
     made: dict[str, Any] = field(default_factory=dict)
     empty_folder: tuple[Any, ...] = ()
+    caches: dict[str, Any] = field(default_factory=dict)
+    caches_held_at: Path = Path()
 
 
 @given(
@@ -1872,10 +1889,10 @@ def emptied_both(machine: Machine, request: pytest.FixtureRequest) -> SinceThen:
     machine.path(".Trash").mkdir()
     held: Quarantine = request.getfixturevalue("held")
     place = machine.path("Sites/client-app/node_modules")
-    old = layout(place)
-    assert held.reclaim(machine.path("Library/Caches")).moved
+    old, caches = layout(place), layout(machine.path("Library/Caches"))
+    (moved_caches,) = held.reclaim(machine.path("Library/Caches")).moved
     (moved,) = held.reclaim(place).moved
-    return SinceThen(place, old, moved.held_at)
+    return SinceThen(place, old, moved.held_at, caches=caches, caches_held_at=moved_caches.held_at)
 
 
 @given("since then nothing")
@@ -2028,11 +2045,17 @@ def the_answer_says(
 
 @then(parsers.re('"Library/Caches" is (?P<caches>back|still in the Trash)'))
 def caches_are(
-    machine: Machine, undone: Receipt, held: Quarantine, contents_before: Any, caches: str
+    machine: Machine,
+    since_then: SinceThen,
+    undone: Receipt,
+    held: Quarantine,
+    open_again: None,
+    caches: str,
 ) -> None:
     place = machine.path("Library/Caches")
     back = caches == "back"
-    assert (place / "com.apple.Safari/cache.db").exists() == back
+    assert _layout_of(place) == (since_then.caches if back else None)
+    assert _layout_of(since_then.caches_held_at) == (None if back else since_then.caches)
     assert (place in _lines(held)) != back
     assert (place in [line.original for line in undone.moved]) == back
 
@@ -2238,10 +2261,14 @@ def still_with_its_line(since_then: SinceThen, held: Quarantine) -> None:
 )
 def folder_and_record(machine: Machine, tmp_path_factory: pytest.TempPathFactory) -> Quarantine:
     ours = machine.path(".sift")
-    for folder, count in (("Big", 5000), ("Small", 150)):
-        machine.path(folder).mkdir()
-        for number in range(count):
-            (machine.path(folder) / f"{number:04d}.txt").write_text("the only copy")
+    for number in range(5000):
+        # Each in a folder of its own, or measuring would be over too soon.
+        own_folder = machine.path("Big") / f"{number:04d}"
+        own_folder.mkdir(parents=True)
+        (own_folder / "photo.txt").write_text("the only copy")
+    machine.path("Small").mkdir()
+    for number in range(150):
+        (machine.path("Small") / f"{number:04d}.txt").write_text("the only copy")
     held = Quarantine(machine.path(".Trash"), record=ours / "record.json")
     assert held.reclaim(machine.path("Library/Caches")).moved
     return held
@@ -2252,16 +2279,22 @@ def take_both_meanwhile(machine: Machine, held: Quarantine) -> Receipt:
     other = Quarantine(held.root, record=held.record_path)
     small = sorted(machine.path("Small").iterdir())
 
-    def one_after_the_other() -> None:
-        for thing in small:
+    def empty(things: list[Path]) -> None:
+        for thing in things:
             assert other.reclaim(thing).moved
 
-    busy = Thread(target=one_after_the_other)
-    busy.start()
     both = [Wanted(path=machine.path("Big")), Wanted(path=held.record_path)]
-    receipt = held.reclaim_all(both)
-    assert busy.is_alive(), "the other sift was done before this one, so it proves nothing"
-    busy.join()
+    with ThreadPoolExecutor() as pool:
+        taking_both = pool.submit(held.reclaim_all, both)
+        # By now it has looked at the record. Each emptying of the other sift replaces that one.
+        until_they_wait(size_of, taking_both)
+        pool.submit(empty, small[:1]).result(timeout=60)
+        # It must still be measuring, or it looked at the record before that was replaced.
+        until_they_wait(size_of, taking_both)
+        pool.submit(empty, small[1:]).result(timeout=60)
+        receipt = taking_both.result(timeout=60)
+    _, after_caches, *_ = [line.original for line in held.held()]
+    assert after_caches == small[0], "nobody replaced the record meanwhile"
     return receipt
 
 

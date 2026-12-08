@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import fcntl
+import inspect
 import os
 import platform
 import stat
 import subprocess
+import sys
 import time
+import traceback
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -384,6 +388,27 @@ def busy_with(held: Quarantine) -> Iterator[int]:
         yield lock
     finally:
         os.close(lock)
+
+
+def until_they_wait(function: Callable[..., Any], *work: Future[Any]) -> None:
+    """Return once one thread for each *work* is in this *function* of sift.
+
+    On a busy machine a fixed sleep can end before they get there. Two looks in a row have
+    to find them, because a thread does a little more in there than wait.
+    """
+    code = inspect.unwrap(function).__code__
+    looks_in_a_row = 0
+    for _ in range(30_000):
+        in_there = [
+            any(frame.f_code is code for frame, _ in traceback.walk_stack(top))
+            for top in sys._current_frames().values()
+        ]
+        looks_in_a_row = looks_in_a_row + 1 if in_there.count(True) == len(work) else 0
+        if looks_in_a_row == 2:
+            return
+        assert not any(each.done() for each in work), "it did not wait"
+        time.sleep(0.001)
+    raise AssertionError(f"nothing came to wait in {code.co_name}")
 
 
 def only_on_a_mac(why: str) -> None:
