@@ -441,7 +441,14 @@
 						style="border-color: var(--review); background: var(--review-bg); color: var(--text)"
 						role="alert"
 					>
-						<span class="scroller max-h-40 min-w-0 flex-1 wrap-anywhere whitespace-pre-line">
+						<!-- A long list scrolls, and not every browser lets the Tab key reach it by itself. -->
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+						<span
+							class="scroller max-h-40 min-w-0 flex-1 wrap-anywhere whitespace-pre-line"
+							role="group"
+							aria-label="Message from sift"
+							tabindex="0"
+						>
 							{problem}
 						</span>
 						<button

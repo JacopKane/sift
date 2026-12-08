@@ -209,6 +209,19 @@ def says_what_went_unjudged(demo: Machine, browser_page: BrowserPage) -> None:
     assert why[1].startswith("sift has no key for "), f"the reason given is {why[1]!r}"
 
 
+@when('I press Shift+Tab from "Try again" beside that message')
+def shift_tab_from_try_again(browser_page: BrowserPage) -> None:
+    browser_page.get_by_role("alert").get_by_role("button", name="Try again").focus()
+    browser_page.keyboard.press("Shift+Tab")
+
+
+@then('the keys are on the message, which sift names "Message from sift"')
+def keys_on_the_message(browser_page: BrowserPage) -> None:
+    # A long message scrolls in its own box. Only a box the keys can reach can be
+    # scrolled without a mouse, and not every browser lets them reach it by itself.
+    expect(browser_page.get_by_role("group", name="Message from sift")).to_be_focused()
+
+
 # ---------------------------------------------------- emptying and undoing ----
 
 EMPTIED = 30_000
