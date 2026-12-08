@@ -113,6 +113,12 @@ Feature: Reclaiming space, reversibly
     When I empty the basket
     Then that file never moved, and the receipt says that it is no longer what the survey saw
 
+  Scenario: The reason why a whole row stayed is said once, and not for each file
+    Given I survey Downloads itself, and "loose files in Downloads" is judged to rebuild itself
+    And another sift is busy with the record
+    When I empty that row, and while sift waits a link takes the place of Downloads
+    Then nothing moved, and the receipt says once that Downloads is no longer what the survey saw
+
   Scenario: Taking loose files takes only the files the survey saw
     Given Downloads holds "dataset-export.zip", "invoice-2023.pdf" and a project "old-site" with its own "node_modules"
     And I survey Downloads itself, and "loose files in Downloads" is judged to rebuild itself
