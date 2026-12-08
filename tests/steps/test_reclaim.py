@@ -816,6 +816,39 @@ def that_file_never_moved(open_page: OpenPage, held: Quarantine, receipt: Receip
     _says_in_words(receipt, f"{open_page.root} is no longer what the survey saw")
 
 
+@when(
+    "I empty that row, and while sift waits a link takes the place of Downloads",
+    target_fixture="waited",
+)
+def downloads_replaced_while_it_waits(
+    machine: Machine, open_page: OpenPage, busy: int
+) -> tuple[Receipt, dict[str, Any], dict[str, Any]]:
+    loose = [path for path in open_page.root.iterdir() if path.is_file()]
+    assert len(loose) > 1, "with one file a reason for each file is also said once"
+    open_page.put_row_in_basket("loose files in Downloads")
+    # No with block. After a failure it would wait for a thread that waits for the lock.
+    emptying = ThreadPoolExecutor().submit(open_page.empty)
+    until_they_wait(Quarantine._nobody_else, emptying)
+    surveyed_folder_replaced(machine, open_page, "Downloads", "a link to another folder")
+    before = layout(machine.root)
+    fcntl.flock(busy, fcntl.LOCK_UN)
+    return emptying.result(timeout=10), before, layout(machine.root)
+
+
+@then("nothing moved, and the receipt says once that Downloads is no longer what the survey saw")
+def said_once(
+    open_page: OpenPage,
+    held: Quarantine,
+    waited: tuple[Receipt, dict[str, Any], dict[str, Any]],
+) -> None:
+    receipt, before, after = waited
+    assert before == after
+    assert open_page.payload["moved"] == [] and held.held() == []
+    assert receipt.refused == [
+        f"{open_page.root} is no longer what the survey saw, so it stayed where it is."
+    ]
+
+
 # ------------------------------------------------ killed, or two at the same time ----
 
 
