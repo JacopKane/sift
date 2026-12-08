@@ -6,6 +6,7 @@ Mac. For the fingerprint, the real page source and the real committed build.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -291,6 +292,97 @@ def back_without_a_survey(
     assert [sent for sent in requests_sent if "/api/" in sent] == [
         f"POST {browser_page.url}api/undo"
     ]
+
+
+class OtherSift:
+    """Holds the lock on the record, as a second sift does while it empties or undoes."""
+
+    def __init__(self, record_folder: Path) -> None:
+        self.record_folder = record_folder
+        self.lock: int | None = None
+
+    def hold(self) -> None:
+        self.lock = os.open(self.record_folder, os.O_RDONLY)
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+
+    def let_go(self) -> None:
+        if self.lock is not None:
+            os.close(self.lock)  # Which unlocks it.
+            self.lock = None
+
+
+@pytest.fixture
+def other_sift(demo: Machine) -> Iterator[OtherSift]:
+    other = OtherSift(demo.path(".sift"))
+    yield other
+    other.let_go()
+
+
+def undo_button(browser_page: BrowserPage) -> Locator:
+    return browser_page.get_by_role("button", name="Undo the last emptying")
+
+
+def empty_button(browser_page: BrowserPage) -> Locator:
+    return browser_page.get_by_role("button", name=re.compile("^Empty"))
+
+
+@when(parsers.parse('I put "{label}" in the Trash panel and press Empty'), target_fixture="picked")
+def put_in_and_press_empty(demo: Machine, browser_page: BrowserPage, label: str) -> list[Path]:
+    """Every folder the row holds. One press takes one of them, so all must stay."""
+    there = [folder for folder in demo.path("Downloads").glob(f"*/{label}") if folder.is_dir()]
+    assert there
+    browser_page.get_by_role("button", name=f"Add {label} to the Trash").click()
+    expect(browser_page.get_by_role("complementary", name="Trash")).to_contain_text(label)
+    empty_button(browser_page).click()
+    expect(status_line(browser_page, "Moving ")).to_be_visible()
+    return there
+
+
+@when("another sift holds the record, and I press Undo during the count")
+def hold_and_undo(
+    browser_page: BrowserPage, other_sift: OtherSift, requests_sent: list[str]
+) -> None:
+    other_sift.hold()
+    with browser_page.expect_request(lambda request: request.url.endswith("/api/undo")):
+        undo_button(browser_page).click()
+
+
+@then("the count stops, and Undo and Empty are off")
+def count_stops_and_buttons_off(browser_page: BrowserPage) -> None:
+    # Well inside the five seconds, so a count that went on would still show.
+    expect(status_line(browser_page, "Moving ")).to_have_count(0, timeout=1000)
+    expect(undo_button(browser_page)).to_have_attribute("aria-disabled", "true")
+    expect(empty_button(browser_page)).to_have_attribute("aria-disabled", "true")
+
+
+@then("pressing Undo or Empty again sends nothing")
+def pressing_again_sends_nothing(browser_page: BrowserPage, requests_sent: list[str]) -> None:
+    # Forced, because Playwright will not press what says it is off, and a person can.
+    undo_button(browser_page).click(force=True)
+    empty_button(browser_page).click(force=True)
+    expect(status_line(browser_page, "Moving ")).to_have_count(0)
+    browser_page.wait_for_timeout(1000)
+    assert [sent for sent in requests_sent if "/api/" in sent] == [
+        f"POST {browser_page.url}api/undo"
+    ]
+
+
+@when("the other sift lets go")
+def other_sift_lets_go(other_sift: OtherSift) -> None:
+    other_sift.let_go()
+
+
+@then(parsers.parse('Undo answers, and "{label}" stays in the Trash panel and in its place'))
+def undo_answers_and_it_stays(
+    browser_page: BrowserPage, requests_sent: list[str], picked: list[Path], label: str
+) -> None:
+    expect(status_line(browser_page, "nothing to undo")).to_be_visible()
+    expect(undo_button(browser_page)).to_have_attribute("aria-disabled", "false")
+    # Longer than the count, so an emptying it had started would have come by now.
+    browser_page.wait_for_timeout(6000)
+    expect(browser_page.get_by_role("complementary", name="Trash")).to_contain_text(label)
+    assert all(folder.is_dir() for folder in picked)
+    assert not [sent for sent in requests_sent if "/api/basket/empty" in sent]
 
 
 # ---------------------------------------------------------------- recording ----

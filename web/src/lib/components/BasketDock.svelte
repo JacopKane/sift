@@ -10,6 +10,7 @@
 	let {
 		items,
 		total,
+		moving,
 		onDrop,
 		onEmpty,
 		onClear,
@@ -17,6 +18,8 @@
 	}: {
 		items: BasketItem[];
 		total: number;
+		/** An emptying or an Undo runs. */
+		moving: boolean;
 		onDrop: (path: string) => void;
 		onEmpty: () => Promise<void>;
 		onClear: () => void;
@@ -34,6 +37,7 @@
 	);
 
 	function start() {
+		if (moving) return;
 		counting = SECONDS;
 		timer = setInterval(() => {
 			counting -= 1;
@@ -48,6 +52,11 @@
 		clearInterval(timer);
 		counting = 0;
 	}
+
+	// Undo stops the count as Cancel does, also when it was started with "Try again".
+	$effect(() => {
+		if (moving) stop();
+	});
 
 	onDestroy(stop);
 </script>
@@ -137,11 +146,13 @@
 				Moving {size(total)} to the Trash in {counting} seconds.
 			</span>
 		{:else}
+			<!-- Not `disabled` while something moves, and Undo neither, or the keyboard focus would be lost. -->
 			<button
 				type="button"
 				onclick={start}
 				disabled={!items.length}
-				class="flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-2 text-[13px] font-semibold transition-[filter] enabled:hover:brightness-105"
+				aria-disabled={moving}
+				class="flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-2 text-[13px] font-semibold transition-[filter] not-aria-disabled:enabled:hover:brightness-105 aria-disabled:opacity-40"
 				style={items.length
 					? 'background: var(--regenerable-solid); color: var(--on-solid)'
 					: 'background: var(--raised); color: var(--faint)'}
@@ -163,10 +174,11 @@
 		{/if}
 		<button
 			type="button"
-			onclick={onUndo}
-			class="rounded-md border p-2 transition-colors hover:bg-[var(--raised)]"
+			onclick={() => !moving && onUndo()}
+			class="rounded-md border p-2 transition-colors not-aria-disabled:hover:bg-[var(--raised)] aria-disabled:opacity-40"
 			style="border-color: var(--edge); color: var(--muted)"
 			aria-label="Undo the last emptying"
+			aria-disabled={moving}
 			title="Undo"
 		>
 			<Undo size={15} aria-hidden="true" />

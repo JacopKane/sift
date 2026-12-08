@@ -25,6 +25,18 @@ Feature: The page in the browser
     Then that "node_modules" is back where it was, and the page did not survey again
 
   @browser
+  Scenario: Undo stops the count, and Undo and Empty do nothing while one of them runs
+    Given the demo machine has Downloads and Desktop but no Pictures, and there is no model key
+    When I open sift
+    And I pick Downloads, which holds the project "old-site"
+    And I put "node_modules" in the Trash panel and press Empty
+    And another sift holds the record, and I press Undo during the count
+    Then the count stops, and Undo and Empty are off
+    And pressing Undo or Empty again sends nothing
+    When the other sift lets go
+    Then Undo answers, and "node_modules" stays in the Trash panel and in its place
+
+  @browser
   Scenario Outline: The recorder stops before the first click when something is not pretend
     Given a recording on the demo machine, but <what is wrong>
     When I start the recorder
