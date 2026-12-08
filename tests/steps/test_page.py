@@ -20,9 +20,10 @@ from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from playwright.sync_api import Locator, expect, sync_playwright
+from playwright.sync_api import Locator, Request, expect, sync_playwright
 from playwright.sync_api import Page as BrowserPage
 from pytest_bdd import given, parsers, scenarios, then, when
 
@@ -220,6 +221,27 @@ def keys_on_the_message(browser_page: BrowserPage) -> None:
     # A long message scrolls in its own box. Only a box the keys can reach can be
     # scrolled without a mouse, and not every browser lets them reach it by itself.
     expect(browser_page.get_by_role("group", name="Message from sift")).to_be_focused()
+
+
+@when('I press "Try again" beside that message', target_fixture="asked_first")
+def try_again_beside_the_notice(browser_page: BrowserPage, requests_sent: list[str]) -> Request:
+    """The first thing the press asks sift for. `requests_sent` starts listening before it."""
+    with browser_page.expect_request(lambda request: "/api/" in request.url) as asked:
+        browser_page.get_by_role("alert").get_by_role("button", name="Try again").click()
+    return asked.value
+
+
+@then("sift surveys Downloads again, and does not run Undo")
+def surveys_again_without_undo(
+    demo: Machine, browser_page: BrowserPage, requests_sent: list[str], asked_first: Request
+) -> None:
+    address = urlsplit(asked_first.url)
+    assert (asked_first.method, address.path) == ("GET", "/api/survey"), asked_first.url
+    assert parse_qs(address.query)["root"] == [str(demo.path("Downloads"))]
+    # Without a key the new survey ends on the same notice. Waiting for it gives a late
+    # request time to arrive before the list is read.
+    expect(browser_page.get_by_role("alert")).to_contain_text("things went unjudged")
+    assert not [sent for sent in requests_sent if "/api/undo" in sent], requests_sent
 
 
 # ---------------------------------------------------- emptying and undoing ----

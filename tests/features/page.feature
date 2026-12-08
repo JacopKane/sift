@@ -13,6 +13,8 @@ Feature: The page in the browser
     And the page says how many things went unjudged, and why
     When I press Shift+Tab from "Try again" beside that message
     Then the keys are on the message, which sift names "Message from sift"
+    When I press "Try again" beside that message
+    Then sift surveys Downloads again, and does not run Undo
 
   @browser
   Scenario: "Try again" beside what Undo said runs Undo again, and does not survey
