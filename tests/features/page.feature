@@ -11,6 +11,8 @@ Feature: The page in the browser
     When I pick Downloads, which holds the project "old-site"
     Then the row "node_modules" says "rebuilds itself", its size, its age and "npm install"
     And the page says how many things went unjudged, and why
+    When I press Shift+Tab from "Try again" beside that message
+    Then the keys are on the message, which sift names "Message from sift"
 
   @browser
   Scenario: "Try again" beside what Undo said runs Undo again, and does not survey
