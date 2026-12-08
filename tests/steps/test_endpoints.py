@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pytest_bdd import given, parsers, scenarios, then, when
 
+from sift.basket import Basket
 from sift.quarantine import Quarantine, Receipt
 from tests.machine import KB, Machine
 from tests.steps.conftest import (
@@ -30,6 +31,7 @@ from tests.steps.conftest import (
     press_empty,
     run,
     small_enough_to_be_loose,
+    until_they_wait,
 )
 
 scenarios("endpoints.feature")
@@ -562,7 +564,10 @@ def press_plus_in_the_old_tab(old_tab: OpenPage) -> list[Any]:
 
 @then('the basket is still empty, and nothing in "app" moved')
 def basket_empty_and_app_as_it_was(old_tab: OpenPage, held: Quarantine) -> None:
-    assert not old_tab.client.delete("/api/basket").json()["items"]
+    # Not with old_tab.empty(), which would give this tab a new list. It has to keep the old one.
+    emptied = old_tab.press_empty()
+    assert emptied.status_code == 200, emptied.text
+    assert emptied.json()["moved"] == [] and emptied.json()["refused"] == [], "something moved"
     assert layout(old_tab.root) == old_tab.before
     assert held.held() == []
 
@@ -652,8 +657,7 @@ def empty_while_the_second_adds(
     with ThreadPoolExecutor() as pool, busy_with(held) as lock:
         # The emptying has read the basket, and waits for this.
         emptying = pool.submit(tabs[0].empty)
-        time.sleep(0.5)
-        assert not emptying.done()
+        until_they_wait(Quarantine._nobody_else, emptying)
         added = tabs[1].client.post(
             "/api/basket",
             json={
@@ -892,8 +896,7 @@ def second_tab_waits(
 ) -> Iterator[tuple[ThreadPoolExecutor, int, Future[Receipt]]]:
     with ThreadPoolExecutor() as pool, busy_with(held) as lock:
         emptying = pool.submit(tabs[1].empty)
-        time.sleep(0.5)
-        assert not emptying.done()
+        until_they_wait(Quarantine._nobody_else, emptying)
         yield pool, lock, emptying
 
 
@@ -908,10 +911,10 @@ def target_added_before_its_turn(
     tabs: tuple[OpenPage, OpenPage],
     waiting: tuple[ThreadPoolExecutor, int, Future[Receipt]],
 ) -> Any:
-    pool, lock, _ = waiting
+    pool, lock, emptying = waiting
     pressed = pool.submit(tabs[0].press_empty)
-    time.sleep(0.5)
-    assert not pressed.done()
+    # The second tab holds the basket while it waits for the Trash, so this one waits for that.
+    until_they_wait(Basket.empty_into, emptying, pressed)
     third = OpenPage(client, held, machine.path("Sites"))
     _survey_and_pick(third, machine, "target")
     assert len(third.basket["items"]) == 2
@@ -925,7 +928,7 @@ def second_moved_node_modules(
 ) -> None:
     _, _, emptying = waiting
     assert emptying.result(timeout=30).refused == []
-    assert [line.original for line in held.held()] == [machine.path(NODE_MODULES)]
+    _only_node_modules_is_held(held, machine)
 
 
 @then(
@@ -939,12 +942,19 @@ def told_and_shows_target(refusal: Any, machine: Machine, client: TestClient) ->
     assert machine.path(TARGET).exists()
 
 
+def _only_node_modules_is_held(held: Quarantine, machine: Machine) -> None:
+    (line,) = held.held()
+    assert line.original == machine.path(NODE_MODULES)
+    # The line is written before the thing moves, so a line alone does not prove a move.
+    assert line.held_at.exists() and not line.original.exists()
+
+
 @when("I take everything out in the first tab", target_fixture="cleared")
 def take_everything_out(
     client: TestClient, waiting: tuple[ThreadPoolExecutor, int, Future[Receipt]]
 ) -> Future[Any]:
     cleared = waiting[0].submit(client.delete, "/api/basket")
-    time.sleep(0.2)
+    until_they_wait(Basket.clear, cleared)
     return cleared
 
 
@@ -960,7 +970,7 @@ def cleared_after_it_moved(
     assert machine.path(NODE_MODULES).exists()
     fcntl.flock(lock, fcntl.LOCK_UN)
     assert cleared.result(timeout=30).json() == {"items": [], "total_bytes": 0}
-    assert [line.original for line in held.held()] == [machine.path(NODE_MODULES)]
+    _only_node_modules_is_held(held, machine)
     assert emptying.result(timeout=30).refused == []
 
 
