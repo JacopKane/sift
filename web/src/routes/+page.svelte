@@ -313,8 +313,17 @@
 		say(reasons(body), true);
 	}
 
+	let moving = $state(false);
+
+	/** One Undo or emptying at a time. Another one meanwhile would wipe the reasons of the first. */
+	async function alone(work: () => Promise<void>) {
+		if (moving) return;
+		moving = true;
+		await work().finally(() => (moving = false));
+	}
+
 	function tryAgain() {
-		if (undoSaidIt) undo();
+		if (undoSaidIt) alone(undo);
 		else if (surveyedRoot) survey(surveyedRoot);
 		else restart();
 	}
@@ -438,8 +447,9 @@
 						<button
 							type="button"
 							onclick={tryAgain}
-							class="shrink-0 rounded-md border px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hover)]"
+							class="shrink-0 rounded-md border px-2 py-1 text-[12px] transition-colors not-aria-disabled:hover:bg-[var(--hover)] aria-disabled:opacity-40"
 							style="border-color: var(--edge-strong)"
+							aria-disabled={undoSaidIt && moving}
 						>
 							Try again
 						</button>
@@ -603,10 +613,11 @@
 				<BasketDock
 					items={basket.items}
 					total={basket.total_bytes}
+					{moving}
 					onDrop={(path) => addToBasket(path, 'row')}
-					onEmpty={emptyBasket}
+					onEmpty={() => alone(emptyBasket)}
 					onClear={clearBasket}
-					onUndo={undo}
+					onUndo={() => alone(undo)}
 				/>
 			</div>
 		</main>
