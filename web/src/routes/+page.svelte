@@ -34,6 +34,7 @@
 	let asking = $state(false);
 	let answer = $state<AskResult | null>(null);
 	let problem = $state('');
+	let undoSaidIt = $state(false);
 	let failed = $state(false);
 
 	let basket = $state<BasketState>({ items: [], total_bytes: 0 });
@@ -99,12 +100,18 @@
 			: []
 	);
 
+	/** "Try again" beside what Undo said runs Undo. Beside anything else it surveys. */
+	function say(words: string, byUndo = false) {
+		problem = words;
+		undoSaidIt = byUndo;
+	}
+
 	function survey(where: string) {
 		step = 1;
 		surveying = true;
 		counted = 0;
 		answer = null;
-		problem = '';
+		say('');
 		failed = false;
 		seen = [];
 		judging = 0;
@@ -137,7 +144,7 @@
 		// back as "macOS is blocking your Downloads folder" — a confident wrong
 		// answer that sends you into System Settings for a problem you don't have.
 		stream.addEventListener('failed', (e) => {
-			problem = JSON.parse(e.data).reason;
+			say(JSON.parse(e.data).reason);
 			surveying = false;
 			failed = true;
 			stream.close();
@@ -150,14 +157,16 @@
 			status = `${counted.toLocaleString()} folders`;
 			// A survey that came back without the model is still a survey. Shown as
 			// a notice beside the results rather than instead of them.
-			problem = payload.note ?? '';
+			say(payload.note ?? '');
 			surveying = false;
 			judging = 0;
 			stream.close();
 		});
 		stream.onerror = () => {
 			if (failed) return; // already explained by the server
-			problem = `Lost the connection while reading ${where}. Sift may have stopped — check the terminal it is running in.`;
+			say(
+				`Lost the connection while reading ${where}. Sift may have stopped — check the terminal it is running in.`
+			);
 			surveying = false;
 			stream.close();
 		};
@@ -183,7 +192,7 @@
 		event.preventDefault();
 		if (!prompt.trim() || !surveyedRoot) return;
 		asking = true;
-		problem = '';
+		say('');
 		answer = null;
 		try {
 			const res = await fetch('/api/ask', {
@@ -195,7 +204,7 @@
 			if (!res.ok) throw new Error(body.detail ?? 'That did not work.');
 			answer = body;
 		} catch (error) {
-			problem = error instanceof Error ? error.message : String(error);
+			say(error instanceof Error ? error.message : String(error));
 		} finally {
 			asking = false;
 		}
@@ -234,8 +243,7 @@
 		const body = await res.json();
 		if (!res.ok) {
 			// Not a basket. Shown as one, it would empty the Trash panel and break it.
-			problem =
-				typeof body.detail === 'string' ? body.detail : 'That could not go in the Trash panel.';
+			say(typeof body.detail === 'string' ? body.detail : 'That could not go in the Trash panel.');
 			return;
 		}
 		basket = body;
@@ -257,17 +265,19 @@
 		}).catch(() => null);
 		if (!res || res.status >= 500) {
 			status = 'emptying did not finish';
-			problem =
-				'Emptying did not finish, so some things may be in the Trash already. The terminal sift runs in may say why.';
+			say(
+				'Emptying did not finish, so some things may be in the Trash already. The terminal sift runs in may say why.'
+			);
 			return;
 		}
 		const body = await res.json();
 		if (!res.ok) {
 			status = 'nothing moved';
-			problem =
+			say(
 				typeof body.detail === 'string'
 					? body.detail
-					: 'Sift could not read the request, so nothing moved. Load the page again.';
+					: 'Sift could not read the request, so nothing moved. Load the page again.'
+			);
 			// Not tried again by itself, because nobody has looked at this basket yet.
 			if (body.basket) basket = body.basket;
 			return;
@@ -280,7 +290,7 @@
 		// Not always empty, because another tab can have put something in meanwhile.
 		basket = body.basket;
 		status = movedInWords(body, body.freed_bytes);
-		problem = reasons(body);
+		say(reasons(body));
 	}
 
 	async function clearBasket() {
@@ -291,14 +301,22 @@
 		const res = await fetch('/api/undo', { method: 'POST' }).catch(() => null);
 		if (!res?.ok) {
 			status = 'undo did not finish';
-			problem =
-				'Undo did not finish, so some things may still be in the Trash. The terminal sift runs in may say why.';
+			say(
+				'Undo did not finish, so some things may still be in the Trash. The terminal sift runs in may say why.',
+				true
+			);
 			return;
 		}
 		const body = await res.json();
 		status = putBackInWords(body);
 		// Set without reasons too, or those of the last emptying would stay.
-		problem = reasons(body);
+		say(reasons(body), true);
+	}
+
+	function tryAgain() {
+		if (undoSaidIt) undo();
+		else if (surveyedRoot) survey(surveyedRoot);
+		else restart();
 	}
 
 	async function loadDuplicates() {
@@ -419,7 +437,7 @@
 						</span>
 						<button
 							type="button"
-							onclick={() => (surveyedRoot ? survey(surveyedRoot) : restart())}
+							onclick={tryAgain}
 							class="shrink-0 rounded-md border px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hover)]"
 							style="border-color: var(--edge-strong)"
 						>
