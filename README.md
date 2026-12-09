@@ -59,15 +59,21 @@ Type *"delete the screenshots on my desktop"*. The model looks through the surve
 
 ### 4. Find duplicates
 
+![Duplicates in a Downloads folder. The row Harbour Festival Promo.mov ×2, 1.0 GB, is open. It marks Harbour Festival Promo.mov to keep and Harbour Festival Promo copy.mov as a copy.](media/duplicates.png)
+
 Press **Also look for duplicates**. sift compares the contents of files with the same length, on your Mac. It marks the oldest file to keep and offers the copies. Nothing stops you from also taking the kept file, alone or with its folder, so check the Trash panel before you press **Empty**.
 
 ### 5. Fill the Trash panel and empty it
+
+![After Empty. At the top, sift says it moved 136.7 MB to the Trash. The Trash panel is empty.](media/basket.png)
 
 Press **+** on a row or drag it to the panel. **Empty** counts down five seconds, and you can cancel. Then what can move goes to the macOS Trash.
 
 The panel shows the verdict of everything you pick, and the record keeps it.
 
 ### 6. Undo
+
+![After Undo. At the top, sift says it put 1 back.](media/undo.png)
 
 Undo puts back everything in the record that can still come back, newest first. What can't go back stays in the Trash and in the record, so a later Undo can try again. Undo still works after you restart sift.
 
