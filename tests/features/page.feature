@@ -68,6 +68,22 @@ Feature: The page in the browser
     Then Undo answers once, and the page still says why "node_modules" stayed in the Trash
 
   @browser
+  Scenario Outline: Another website cannot start a survey, and the same address typed in still does
+    Given the demo machine has Downloads and Desktop but no Pictures, and there is no model key
+    And sift runs on it, and another website has a link to sift with Downloads in it
+    When I open that website, and <how I get to sift>
+    Then I am on sift's first screen, and its address names no folder
+    And sift was never asked to survey
+    When I type the same address myself
+    Then sift surveys Downloads at once
+    And the row "node_modules" says "rebuilds itself", its size, its age and "npm install"
+
+    Examples:
+      | how I get to sift                   |
+      | I click the link                    |
+      | the website sends the tab by itself |
+
+  @browser
   Scenario Outline: The recorder stops before the first click when something is not pretend
     Given a recording on the demo machine, but <what is wrong>
     When I start the recorder
