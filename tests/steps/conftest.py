@@ -488,7 +488,10 @@ class EachTimeBefore:
         def before_each_line(frame: FrameType, event: str, _: Any) -> Any:
             if event == "line" and frame.f_lineno in self._lines:
                 self.arrivals += 1
-                other = threading.Thread(target=self._act, args=(dict(frame.f_locals),))
+                # A daemon, so a thread that never ends cannot keep pytest from exiting.
+                other = threading.Thread(
+                    target=self._act, args=(dict(frame.f_locals),), daemon=True
+                )
                 other.start()
                 other.join(timeout=60)
                 assert not other.is_alive(), f"{self._code.co_name} waited for a minute"
