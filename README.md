@@ -117,7 +117,7 @@ flowchart TD
 - **sift does not delete your files.** It renames them into the Trash. You get the space back when you empty the Trash in Finder.
 - **No verdict refuses you.** It is your disk. sift says no when it can't move something safely, when the page is out of date, or when a file or folder has become another kind of thing, such as a link. When something does not move or come back, sift says why.
 - **sift does not check for edits.** A file you changed after the survey goes along, and so does a different file or folder with the same name.
-- **Undo is sift's own, not the Finder's.** Things get names such as `0000-photos` in the Trash. Use Undo in sift and not Put Back in Finder. Keep the `~/.sift` folder, because Undo needs the record in it.
+- **Undo is sift's own, not the Finder's.** Things get names such as `10000-photos` in the Trash. Use Undo in sift and not Put Back in Finder. Keep the `~/.sift` folder, because Undo needs the record in it.
 - **Undo does not overwrite.** If something new is in the old place, the old copy stays in the Trash. Only an empty folder makes room for a folder.
 - **The record is yours.** It is in `~/.sift/record.json` and says what moved, from where and with which verdict.
 
@@ -171,7 +171,6 @@ export OPENAI_API_KEY=your-key       # or GOOGLE_API_KEY, ANTHROPIC_API_KEY
 - **A row such as `source` gives one folder per press**, even when it stands for one in each project. Empty, then press **+** again for the next. A row that rebuilds itself, such as `node_modules`, goes whole in one press.
 - **A dropped folder is only for looking.** The browser reads its names and sizes, up to 50,000 files. Only rules that go by folder name, such as `node_modules`, judge it, and nothing in it can go to the Trash. Choose a place or name the folder in the command to do more.
 - **Ask finds files, not folders.**
-- **An older sift running at the same time** can pick a name in the Trash that this sift also uses. A file this sift moved there can then be lost. Run one sift at a time.
 - **Another disk.** sift moves things only within one disk, so things on an external drive stay.
 - **Only the 40 largest unknown things are judged.** Smaller ones get no row.
 - **Duplicates** smaller than 4 KB are skipped. Comparing a file that is only in the cloud downloads it.
