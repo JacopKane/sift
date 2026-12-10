@@ -463,6 +463,57 @@ class StopAt:
         self._go_on.set()
 
 
+class EachTimeBefore:
+    """A breakpoint before each line of *function* of sift that holds *at*, in the thread
+    of `run`.
+
+    Nothing of sift is replaced. Each time that thread gets there, it waits while
+    *meanwhile* runs in a thread of its own with what the function holds at that moment,
+    as another program would that acts in that very instant. A race that a timer hits
+    only now and then is hit every time this way.
+    """
+
+    def __init__(
+        self, function: Callable[..., Any], at: str, meanwhile: Callable[[dict[str, Any]], None]
+    ) -> None:
+        self._code = inspect.unwrap(function).__code__
+        source, first = inspect.getsourcelines(self._code)
+        self._lines = {first + number for number, text in enumerate(source) if at in text}
+        assert self._lines, f"no line of {self._code.co_name} holds {at}"
+        self._meanwhile = meanwhile
+        self._failures: list[BaseException] = []
+        self.arrivals = 0
+
+    def run[Result](self, work: Callable[..., Result], *arguments: Any) -> Result:
+        def before_each_line(frame: FrameType, event: str, _: Any) -> Any:
+            if event == "line" and frame.f_lineno in self._lines:
+                self.arrivals += 1
+                other = threading.Thread(target=self._act, args=(dict(frame.f_locals),))
+                other.start()
+                other.join(timeout=60)
+                assert not other.is_alive(), f"{self._code.co_name} waited for a minute"
+            return before_each_line
+
+        def at_each_call(frame: FrameType, event: str, _: Any) -> Any:
+            return before_each_line if frame.f_code is self._code else None
+
+        earlier = sys.gettrace()
+        sys.settrace(at_each_call)
+        try:
+            result = work(*arguments)
+        finally:
+            sys.settrace(earlier)
+        if self._failures:
+            raise self._failures[0]
+        return result
+
+    def _act(self, held_there: dict[str, Any]) -> None:
+        try:
+            self._meanwhile(held_there)
+        except BaseException as failure:
+            self._failures.append(failure)
+
+
 def only_on_a_mac(why: str) -> None:
     if platform.system() != "Darwin":
         pytest.skip(why)
