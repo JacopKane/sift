@@ -179,6 +179,7 @@ Feature: What the browser can do
       | https://other.example                             | undo                            | 403  | nothing came back                          |
       | https://other.example                             | survey Downloads with the model | 403  | nothing was read and no model was asked    |
       | an address that only pretends to be this computer | empty the basket                | 400  | nothing moved                              |
+      | an address that only pretends to be this computer | survey Downloads with the model | 400  | nothing was read and no model was asked    |
       | sift's own page                                   | empty the basket                | 200  | node_modules is in the Trash with its line |
 
   Scenario: No other website can show sift inside its own page
