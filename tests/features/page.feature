@@ -53,6 +53,20 @@ Feature: The page in the browser
     Then the emptying answers, and one "node_modules" is in the Trash with no Undo sent
 
   @browser
+  Scenario: "Try again" beside what Undo said does nothing while an Undo runs
+    Given the demo machine has Downloads and Desktop but no Pictures, and there is no model key
+    When I open sift
+    And I pick Downloads, which holds the project "old-site"
+    And I put "node_modules" in the Trash panel and empty it
+    And something new stands where that "node_modules" was
+    And I press Undo
+    Then the page says that "node_modules" stayed in the Trash, because something is in its place
+    When another sift holds the record, and I press "Try again" beside that reason
+    Then "Try again" is off, and pressing it again sends nothing
+    When the other sift lets go
+    Then Undo answers once, and the page still says why "node_modules" stayed in the Trash
+
+  @browser
   Scenario Outline: The recorder stops before the first click when something is not pretend
     Given a recording on the demo machine, but <what is wrong>
     When I start the recorder

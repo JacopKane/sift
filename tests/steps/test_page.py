@@ -470,6 +470,46 @@ def emptying_answers_without_undo(
     assert not [sent for sent in requests_sent if "/api/undo" in sent], requests_sent
 
 
+def try_again_button(browser_page: BrowserPage) -> Locator:
+    return browser_page.get_by_role("alert").get_by_role("button", name="Try again")
+
+
+@when('another sift holds the record, and I press "Try again" beside that reason')
+def hold_and_try_again(
+    browser_page: BrowserPage, other_sift: OtherSift, requests_sent: list[str]
+) -> None:
+    other_sift.hold()
+    with browser_page.expect_request(lambda request: request.url.endswith("/api/undo")):
+        try_again_button(browser_page).click()
+
+
+@then('"Try again" is off, and pressing it again sends nothing')
+def try_again_is_off(browser_page: BrowserPage, requests_sent: list[str]) -> None:
+    expect(try_again_button(browser_page)).to_have_attribute("aria-disabled", "true")
+    # Forced, because Playwright will not press what says it is off, and a person can.
+    try_again_button(browser_page).click(force=True)
+    browser_page.wait_for_timeout(1000)
+    assert [sent for sent in requests_sent if "/api/" in sent] == [
+        f"POST {browser_page.url}api/undo"
+    ]
+
+
+@then(parsers.parse('Undo answers once, and the page still says why "{name}" stayed in the Trash'))
+def undo_answers_once(
+    browser_page: BrowserPage, requests_sent: list[str], emptied: Path, name: str
+) -> None:
+    assert emptied.name == name
+    # On again only when the Undo that waited has answered.
+    expect(try_again_button(browser_page)).to_have_attribute("aria-disabled", "false")
+    expect(browser_page.get_by_role("alert")).to_contain_text(
+        f"{emptied} stayed in the Trash, because something is in its place."
+    )
+    assert (emptied / "new.txt").is_file()
+    assert [sent for sent in requests_sent if "/api/" in sent] == [
+        f"POST {browser_page.url}api/undo"
+    ]
+
+
 # ---------------------------------------------------------------- recording ----
 
 
