@@ -2,8 +2,6 @@
 
 **See what fills your Mac's disk and what can be made again. Move what you don't need to the Trash, and undo it if you change your mind.** sift runs on your Mac and opens in your browser.
 
-> **Today's sift can still lose a file.** If an app saves a file at the very moment Undo puts something back in the same place, Undo can replace that file. Try sift on files you have a copy of, and check the Trash before you empty it.
-
 ```bash
 uvx --refresh --from git+https://github.com/JacopKane/sift sift
 ```
@@ -173,6 +171,7 @@ export OPENAI_API_KEY=your-key       # or GOOGLE_API_KEY, ANTHROPIC_API_KEY
 - **A row such as `source` gives one folder per press**, even when it stands for one in each project. Empty, then press **+** again for the next. A row that rebuilds itself, such as `node_modules`, goes whole in one press.
 - **A dropped folder is only for looking.** The browser reads its names and sizes, up to 50,000 files. Only rules that go by folder name, such as `node_modules`, judge it, and nothing in it can go to the Trash. Choose a place or name the folder in the command to do more.
 - **Ask finds files, not folders.**
+- **An older sift running at the same time** can pick a name in the Trash that this sift also uses. A file this sift moved there can then be lost. Run one sift at a time.
 - **Another disk.** sift moves things only within one disk, so things on an external drive stay.
 - **Only the 40 largest unknown things are judged.** Smaller ones get no row.
 - **Duplicates** smaller than 4 KB are skipped. Comparing a file that is only in the cloud downloads it.
