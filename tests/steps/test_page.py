@@ -395,7 +395,8 @@ def pressing_again_sends_nothing(browser_page: BrowserPage, requests_sent: list[
     # Forced, because Playwright will not press what says it is off, and a person can.
     undo_button(browser_page).click(force=True)
     empty_button(browser_page).click(force=True)
-    expect(status_line(browser_page, "Moving ")).to_have_count(0)
+    # One second, or a count that started could end inside the wait.
+    expect(status_line(browser_page, "Moving ")).to_have_count(0, timeout=1000)
     browser_page.wait_for_timeout(1000)
     assert [sent for sent in requests_sent if "/api/" in sent] == [
         f"POST {browser_page.url}api/undo"
