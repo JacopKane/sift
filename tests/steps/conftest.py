@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -392,18 +391,23 @@ def busy_with(held: Quarantine) -> Iterator[int]:
         os.close(lock)
 
 
-def until_they_wait(function: Callable[..., Any], *work: Future[Any]) -> None:
-    """Return once one thread for each *work* is in this *function* of sift.
+def until_they_wait(function: Callable[..., Any], *work: Future[Any], at: str) -> None:
+    """Return once one thread for each *work* waits in this *function* of sift, on the line
+    that holds *at*.
 
-    On a busy machine a fixed sleep can end before they get there. Two looks in a row have
-    to find them, because a thread does a little more in there than wait.
+    On a busy machine a fixed sleep can end before they get there. Only a thread that has
+    nothing of ours above that line counts, because one that is anywhere else in the
+    function, or deeper in what it calls, is not waiting there. Two looks in a row have to
+    find them, because a thread passes that line on its way out too.
     """
     code = inspect.unwrap(function).__code__
+    source, first = inspect.getsourcelines(code)
+    (line,) = [first + number for number, text in enumerate(source) if at in text]
     looks_in_a_row = 0
     for _ in range(30_000):
         in_there = [
-            any(frame.f_code is code for frame, _ in traceback.walk_stack(top))
-            for top in sys._current_frames().values()
+            innermost.f_code is code and innermost.f_lineno == line
+            for innermost in sys._current_frames().values()
         ]
         looks_in_a_row = looks_in_a_row + 1 if in_there.count(True) == len(work) else 0
         if looks_in_a_row == 2:

@@ -657,7 +657,7 @@ def empty_while_the_second_adds(
     with ThreadPoolExecutor() as pool, busy_with(held) as lock:
         # The emptying has read the basket, and waits for this.
         emptying = pool.submit(tabs[0].empty)
-        until_they_wait(Quarantine._nobody_else, emptying)
+        until_they_wait(Quarantine._nobody_else, emptying, at="fcntl.flock(")
         added = tabs[1].client.post(
             "/api/basket",
             json={
@@ -896,7 +896,7 @@ def second_tab_waits(
 ) -> Iterator[tuple[ThreadPoolExecutor, int, Future[Receipt]]]:
     with ThreadPoolExecutor() as pool, busy_with(held) as lock:
         emptying = pool.submit(tabs[1].empty)
-        until_they_wait(Quarantine._nobody_else, emptying)
+        until_they_wait(Quarantine._nobody_else, emptying, at="fcntl.flock(")
         yield pool, lock, emptying
 
 
@@ -911,10 +911,10 @@ def target_added_before_its_turn(
     tabs: tuple[OpenPage, OpenPage],
     waiting: tuple[ThreadPoolExecutor, int, Future[Receipt]],
 ) -> Any:
-    pool, lock, emptying = waiting
+    pool, lock, _ = waiting
     pressed = pool.submit(tabs[0].press_empty)
     # The second tab holds the basket while it waits for the Trash, so this one waits for that.
-    until_they_wait(Basket.empty_into, emptying, pressed)
+    until_they_wait(Basket.empty_into, pressed, at="with self._emptying")
     third = OpenPage(client, held, machine.path("Sites"))
     _survey_and_pick(third, machine, "target")
     assert len(third.basket["items"]) == 2
@@ -954,7 +954,7 @@ def take_everything_out(
     client: TestClient, waiting: tuple[ThreadPoolExecutor, int, Future[Receipt]]
 ) -> Future[Any]:
     cleared = waiting[0].submit(client.delete, "/api/basket")
-    until_they_wait(Basket.clear, cleared)
+    until_they_wait(Basket.clear, cleared, at="with self._emptying")
     return cleared
 
 
