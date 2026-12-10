@@ -291,7 +291,7 @@ Feature: Reclaiming space, reversibly
     Given an older sift moved the node_modules of client-app, and then the Trash was emptied in Finder
     And the older record is half written <until when>
     When I empty the node_modules of another-app
-    Then it gets a new name in the Trash
+    Then it gets a new name in the Trash, one that an older sift never gives
     And the receipt <says that the older record could not be read>
     When the older record is whole again, and the older sift undoes what is in it
     Then the second is in the Trash with its line, and nothing is in the place of the first
@@ -379,7 +379,7 @@ Feature: Reclaiming space, reversibly
       | an older sift | Sites/client-app/node_modules | Sites/client-app  |
 
   Scenario Outline: A place in the Trash that an older sift used again is not mixed up
-    Given I emptied <the first>, and then the Trash was emptied in Finder
+    Given a sift from before the names in the Trash began at 10000 emptied <the first>, and then the Trash was emptied in Finder
     And an older sift moved <the second> to the same place, and a new one was made where that was
     When I undo
     Then the second is still in the Trash, as it was moved, and nothing is in the place of the first
@@ -408,9 +408,22 @@ Feature: Reclaiming space, reversibly
     Given I emptied "Library/Caches"
     And an older sift moved the node_modules of client-app, and then the Trash was emptied in Finder
     When I empty the node_modules of another-app
-    Then it gets a new name in the Trash
+    Then it gets a new name in the Trash, one that an older sift never gives
     When the older sift undoes what is in its own record
     Then the second is in the Trash with its line, and nothing is in the place of the first
+
+  Scenario Outline: An older sift that empties at the same moment never replaces or mixes up what this sift moved
+    Given a <kind> "<name>" in client-app for this sift, and one of the same name in another-app for an older sift
+    When the older sift empties its own, and this sift empties its own just after the older one picked a name in the Trash
+    Then each is in the Trash where exactly one record names it, with what it held before
+    And no place in the Trash is named by both records
+    When each sift undoes what is in its own record
+    Then both are back in their own places, each with its own contents
+
+    Examples:
+      | kind   | name         |
+      | file   | notes.txt    |
+      | folder | node_modules |
 
   Scenario: What somebody else put in the place of a thing in the Trash stays there
     Given I emptied the node_modules of client-app, and then the Trash was emptied in Finder
