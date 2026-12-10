@@ -147,6 +147,38 @@ Feature: What the browser can do
       | two big films        | the rest of app    | holiday/film.iso | the rest of app |
       | its own node_modules | loose files in app | node_modules     | app             |
 
+  Scenario: One press takes every folder of a row that rebuilds itself
+    Given a project "app" with its own node_modules
+    And a tab that shows one row "node_modules" for both projects in Sites
+    When I press + on that row
+    Then the basket shows both folders, each with its own size, and together they are the size of the row
+    When I press Empty in that tab
+    Then both folders are in the Trash, each with its own line in the record
+    And the answer says that 2 things moved and nothing stayed
+    And the list has no row "node_modules", and the map and the totals came down by the size of the row
+    When I press Undo
+    Then the answer says that 2 things came back and nothing stayed
+    And both folders are back where they were, with everything they held
+
+  Scenario: A folder that cannot move stays, and its row stays for that folder alone
+    Given a project "app" with its own node_modules
+    And a tab that shows one row "node_modules" for both projects in Sites
+    And since that survey nobody may change the folder "app"
+    When I press + on that row
+    And I press Empty in that tab
+    Then the "node_modules" of "client-app" is in the Trash, and the one of "app" never moved
+    And the answer says that 1 thing moved and 1 stayed, and gives a reason for the one of "app" and for nothing else
+    And the row "node_modules" is still in the list, for 1 folder, with the size of the one of "app"
+
+  Scenario: A row that cannot be replaced still gives one folder for each press
+    Given a project "app" with its own src
+    And a tab that shows one row "source" for both projects in Sites
+    When I press + on that row
+    Then the basket shows one of the two folders, with that folder's own size
+    When I press Empty in that tab
+    Then that one folder is in the Trash, and the other "src" never moved
+    And the row "source" is still in the list, for 1 folder
+
   Scenario: The browser can ask for duplicates
     Given a file "Downloads/report.pdf" holding "quarterly numbers"
     And a file "Archive/report-final.pdf" holding "quarterly numbers"

@@ -22,7 +22,8 @@ Feature: The page in the browser
     When I open sift
     And I pick Downloads, which holds the project "old-site"
     And I put "node_modules" in the Trash panel and empty it
-    And something new stands where that "node_modules" was
+    Then the row "node_modules" is no longer in the list, and every folder it stood for is in the Trash
+    When something new stands where that "node_modules" was
     And I press Undo
     Then the page says that "node_modules" stayed in the Trash, because something is in its place
     When I move the new one aside, and press "Try again" beside that reason
@@ -51,7 +52,7 @@ Feature: The page in the browser
     Then the emptying waits, and Undo, Empty and "Try again" beside that message are off
     And pressing Undo, Empty or "Try again" meanwhile sends nothing
     When the other sift lets go
-    Then the emptying answers, and one "node_modules" is in the Trash with no Undo sent
+    Then the emptying answers, and every "node_modules" of the row is in the Trash with no Undo sent
 
   @browser
   Scenario: "Try again" beside what Undo said does nothing while an Undo runs

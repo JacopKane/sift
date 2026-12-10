@@ -170,7 +170,7 @@ export OPENAI_API_KEY=your-key       # or GOOGLE_API_KEY, ANTHROPIC_API_KEY
 
 ## Known limits
 
-- **A row can stand for several folders**, such as each `node_modules` in a project folder. **+** takes one of them. Empty, then press **+** again for the next.
+- **A row such as `source` gives one folder per press**, even when it stands for one in each project. Empty, then press **+** again for the next. A row that rebuilds itself, such as `node_modules`, goes whole in one press.
 - **A dropped folder is only for looking.** The browser reads its names and sizes, up to 50,000 files. Only rules that go by folder name, such as `node_modules`, judge it, and nothing in it can go to the Trash. Choose a place or name the folder in the command to do more.
 - **Ask finds files, not folders.**
 - **Another disk.** sift moves things only within one disk, so things on an external drive stay.

@@ -107,14 +107,14 @@ class Basket:
             return receipt
 
 
-def item_for_row(
+def items_for_row(
     tree: ScanNode,
     plan: Plan | None,
     path: Path,
     size_bytes: int | None,
     excluding: list[Path] | None,
-) -> Item:
-    """Build a basket item that takes exactly what the plan's row for *path* says.
+) -> list[Item]:
+    """Build the basket items that take exactly what the plan's row for *path* says.
 
     Raises KeyError when the last plan has no such row of *size_bytes* that leaves
     *excluding* alone, which is what the page shows. Path and size are not enough. When
@@ -132,11 +132,15 @@ def item_for_row(
     if row is None:
         raise KeyError(f"there is no such row for {path}")
 
-    node = nodes_by_path(tree)[path]
+    nodes = nodes_by_path(tree)
+    node = nodes[path]
     part = _part_of(node, row)
-    # A row from a rule can hold several folders, and this takes one of them.
-    size_taken = row.size_bytes if part else node.size_bytes
-    return _item(tree, node, size_taken, row.verdict, part)
+    if part:
+        return [_item(tree, node, row.size_bytes, row.verdict, part)]
+    # Only a row that rebuilds itself goes whole. Every project's own source can share one
+    # row, and one press must not put all of it in the Trash panel. There it takes one.
+    taken = row.paths if row.verdict is Verdict.REGENERABLE else [path]
+    return [_item(tree, nodes[each], nodes[each].size_bytes, row.verdict) for each in taken]
 
 
 def _part_of(node: ScanNode, row: PlanItem) -> Part | None:

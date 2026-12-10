@@ -267,17 +267,40 @@ def status_line(browser_page: BrowserPage, starts_with: str) -> Locator:
     )
 
 
+def row_folders(demo: Machine, label: str) -> list[Path]:
+    """Every folder in Downloads that the row *label* stands for, as the demo was built."""
+    downloads = demo.path("Downloads")
+    folders = set()
+    for file in map(demo.path, demo.files):
+        parts = file.relative_to(downloads).parts if file.is_relative_to(downloads) else ()
+        if len(parts) > 2 and parts[1] == label:
+            folders.add(downloads / parts[0] / label)
+    return sorted(folders)
+
+
 @when(parsers.parse('I put "{label}" in the Trash panel and empty it'), target_fixture="emptied")
 def put_in_and_empty(demo: Machine, browser_page: BrowserPage, label: str) -> Path:
-    """The folder that left. A row from a rule holds several, and one press takes one."""
-    there = [folder for folder in demo.path("Downloads").glob(f"*/{label}") if folder.is_dir()]
+    """One of the folders that left. The row holds several, and one press takes all of them."""
+    there = row_folders(demo, label)
     assert len(there) > 1, "the row should hold more than one folder, as on a real Mac"
     browser_page.get_by_role("button", name=f"Add {label} to the Trash").click()
     browser_page.get_by_role("button", name=re.compile("^Empty")).click()
     expect(status_line(browser_page, "moved ")).to_be_visible(timeout=EMPTIED)
-    gone = [folder for folder in there if not folder.exists()]
-    assert len(gone) == 1, f"left: {gone}"
-    return gone[0]
+    left = [folder for folder in there if folder.exists()]
+    assert not left, f"left: {left}"
+    return there[0]
+
+
+@then(
+    parsers.parse(
+        'the row "{label}" is no longer in the list, and every folder it stood for is in the Trash'
+    )
+)
+def row_gone_and_all_in_the_trash(demo: Machine, browser_page: BrowserPage, label: str) -> None:
+    expect(browser_page.get_by_role("button", name=f"Add {label} to the Trash")).to_have_count(0)
+    there = row_folders(demo, label)
+    assert not [folder for folder in there if folder.exists()]
+    assert len(list(demo.path(".Trash").glob(f"*-{label}"))) == len(there)
 
 
 @when(parsers.parse('something new stands where that "{name}" was'))
@@ -322,10 +345,16 @@ def back_without_a_survey(
     name: str,
 ) -> None:
     assert emptied.name == name
-    expect(status_line(browser_page, "put 1 back")).to_be_visible()
+    # The whole line, because the first Undo already said "put 1 back, 1 could not go back".
+    expect(status_line(browser_page, "put 1 back")).to_have_text("put 1 back")
     expect(browser_page.get_by_role("alert")).to_have_count(0)
-    files = [demo.path(file) for file in demo.files if demo.path(file).is_relative_to(emptied)]
-    assert files
+    folders = row_folders(demo, name)
+    files = [
+        demo.path(file)
+        for file in demo.files
+        if any(demo.path(file).is_relative_to(folder) for folder in folders)
+    ]
+    assert emptied in folders
     assert all(file.is_file() for file in files)
     assert [sent for sent in requests_sent if "/api/" in sent] == [
         f"POST {browser_page.url}api/undo"
@@ -370,9 +399,9 @@ def try_again_button(browser_page: BrowserPage) -> Locator:
 
 @when(parsers.parse('I put "{label}" in the Trash panel and press Empty'), target_fixture="picked")
 def put_in_and_press_empty(demo: Machine, browser_page: BrowserPage, label: str) -> list[Path]:
-    """Every folder the row holds. One press takes one of them, so all must stay."""
-    there = [folder for folder in demo.path("Downloads").glob(f"*/{label}") if folder.is_dir()]
-    assert there
+    """Every folder the row holds. One press takes all of them, and none has moved yet."""
+    there = row_folders(demo, label)
+    assert len(there) > 1, "the row should hold more than one folder, as on a real Mac"
     browser_page.get_by_role("button", name=f"Add {label} to the Trash").click()
     expect(browser_page.get_by_role("complementary", name="Trash")).to_contain_text(label)
     empty_button(browser_page).click()
@@ -464,7 +493,11 @@ def pressing_meanwhile_sends_nothing(browser_page: BrowserPage, requests_sent: l
     assert asked[0].startswith(f"POST {browser_page.url}api/basket/empty?"), asked
 
 
-@then(parsers.parse('the emptying answers, and one "{label}" is in the Trash with no Undo sent'))
+@then(
+    parsers.parse(
+        'the emptying answers, and every "{label}" of the row is in the Trash with no Undo sent'
+    )
+)
 def emptying_answers_without_undo(
     demo: Machine,
     browser_page: BrowserPage,
@@ -474,10 +507,10 @@ def emptying_answers_without_undo(
 ) -> None:
     expect(status_line(browser_page, "moved ")).to_be_visible(timeout=EMPTIED)
     expect(undo_button(browser_page)).to_have_attribute("aria-disabled", "false")
-    gone = [folder for folder in picked if not folder.exists()]
-    assert len(gone) == 1, f"left: {gone}"
-    # An Undo that went through after the emptying would have brought it back.
-    assert list(demo.path(".Trash").glob(f"*-{label}")), "nothing is in the Trash"
+    left = [folder for folder in picked if folder.exists()]
+    assert not left, f"left: {left}"
+    # An Undo that went through after the emptying would have brought them back.
+    assert len(list(demo.path(".Trash").glob(f"*-{label}"))) == len(picked)
     assert not [sent for sent in requests_sent if "/api/undo" in sent], requests_sent
 
 

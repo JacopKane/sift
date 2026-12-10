@@ -13,6 +13,7 @@ import shutil
 import time
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
@@ -560,6 +561,7 @@ def app_with(machine: Machine, what_is_in_it: str) -> None:
             "other.iso": BIG_ENOUGH_FOR_A_ROW,
         },
         "its own node_modules": {"node_modules/react/index.js": 300 * KB},
+        "its own src": {"src/index.js": 3 * KB},
     }[what_is_in_it]
     for name, size in {"package.json": KB, "README.md": 2 * KB, **files}.items():
         place = machine.path("Sites/app") / name
@@ -653,6 +655,192 @@ def emptying_leaves_it(old_tab: OpenPage, reply: Any, kept: str) -> None:
         for name, seen in old_tab.before.items()
         if name == prefix or name.startswith(f"{prefix}/")
     }
+
+
+# ------------------------------------------ a row for the folders of two projects ----
+
+
+FOLDER_OF_ROW = {"node_modules": "node_modules", "source": "src"}
+
+
+@dataclass
+class TabWithRow:
+    tab: OpenPage
+    row: dict[str, Any]
+    """The row as this tab shows it, from before anything was pressed."""
+
+    def now(self) -> dict[str, Any] | None:
+        """The same row in what the tab shows now. None when it is gone from the list."""
+        return _row_for_both(self.tab, self.row["label"])
+
+    def unchanged(self, folder: Path) -> bool:
+        """Whether *folder* holds the very same things as before the press."""
+        inside = str(folder.relative_to(self.tab.root))
+
+        def under(seen: dict[str, Any]) -> dict[str, Any]:
+            return {name: it for name, it in seen.items() if name.startswith(inside)}
+
+        return under(layout(self.tab.root)) == under(self.tab.before)
+
+
+def _row_for_both(tab: OpenPage, label: str) -> dict[str, Any] | None:
+    """The row for that folder of client-app or of app.
+
+    Found by its folders, because three rules give a row the label "source".
+    """
+    wanted = {str(tab.root / project / FOLDER_OF_ROW[label]) for project in ("client-app", "app")}
+    found = [row for row in tab.rows() if row["label"] == label and wanted & set(row["paths"])]
+    assert len(found) <= 1, found
+    return found[0] if found else None
+
+
+def _size(folder: str | Path) -> int:
+    return sum(file.stat().st_size for file in Path(folder).rglob("*") if file.is_file())
+
+
+@given(
+    parsers.parse('a tab that shows one row "{label}" for both projects in Sites'),
+    target_fixture="shown",
+)
+def tab_with_a_row_for_both(
+    client: TestClient, held: Quarantine, machine: Machine, label: str
+) -> TabWithRow:
+    tab = OpenPage(client, held, machine.path("Sites"))
+    tab.survey(judged=[])
+    row = _row_for_both(tab, label)
+    assert row is not None, f"there is no row {label}"
+    assert sorted(row["paths"]) == sorted(
+        str(tab.root / project / FOLDER_OF_ROW[label]) for project in ("app", "client-app")
+    )
+    tab.before = layout(tab.root)
+    return TabWithRow(tab, row)
+
+
+@when("I press + on that row", target_fixture="replies")
+def press_plus_on_the_row(shown: TabWithRow) -> list[Any]:
+    return [shown.tab.press_plus(shown.row)]
+
+
+@then(
+    "the basket shows both folders, each with its own size, "
+    "and together they are the size of the row"
+)
+def basket_shows_both(shown: TabWithRow, replies: list[Any]) -> None:
+    (reply,) = replies
+    assert reply.status_code == 200, reply.text
+    items = {item["path"]: (item["whole"], item["size_bytes"]) for item in reply.json()["items"]}
+    assert items == {path: (True, _size(path)) for path in shown.row["paths"]}
+    assert reply.json()["total_bytes"] == shown.row["size_bytes"]
+
+
+@when("I press Empty in that tab", target_fixture="emptied")
+def press_empty_in_that_tab(shown: TabWithRow) -> dict[str, Any]:
+    shown.tab.empty()
+    return shown.tab.payload
+
+
+@then("both folders are in the Trash, each with its own line in the record")
+def both_in_the_trash(shown: TabWithRow, held: Quarantine) -> None:
+    lines = held.held()
+    assert sorted(str(line.original) for line in lines) == sorted(shown.row["paths"])
+    # The line is written before the thing moves, so a line alone does not prove a move.
+    assert all(line.held_at.exists() and not line.original.exists() for line in lines)
+
+
+@then(parsers.parse("the answer says that {count:d} things moved and nothing stayed"))
+def things_moved(emptied: dict[str, Any], count: int) -> None:
+    assert (emptied["rows"], emptied["refused"]) == (_rows(moved=count), [])
+
+
+@then(
+    'the list has no row "node_modules", and the map and the totals came down '
+    "by the size of the row"
+)
+def no_row_and_totals_down(shown: TabWithRow, emptied: dict[str, Any]) -> None:
+    assert shown.now() is None, "the row is still in the list"
+    assert not set(shown.row["paths"]) & set(_paths_in_map(emptied["chart"]))
+    before, after = shown.tab.first_totals, emptied["plan"]
+    assert before["total"] - after["surveyed_bytes"] == shown.row["size_bytes"]
+    assert before["reclaimable"] - after["reclaimable_bytes"] == shown.row["size_bytes"]
+
+
+def _paths_in_map(node: dict[str, Any]) -> list[str]:
+    return [node["path"], *(path for child in node["children"] for path in _paths_in_map(child))]
+
+
+@then(parsers.parse("the answer says that {count:d} things came back and nothing stayed"))
+def things_came_back(undone: dict[str, Any], count: int) -> None:
+    assert (undone["rows"], undone["refused"]) == (_rows(moved=count), [])
+
+
+@then("both folders are back where they were, with everything they held")
+def both_back(shown: TabWithRow) -> None:
+    assert layout(shown.tab.root) == shown.tab.before
+
+
+@given(parsers.parse('since that survey nobody may change the folder "{project}"'))
+def nobody_may_change(machine: Machine, project: str) -> Iterator[None]:
+    folder = machine.path(f"Sites/{project}")
+    folder.chmod(0o555)
+    yield
+    folder.chmod(0o755)
+
+
+@then('the "node_modules" of "client-app" is in the Trash, and the one of "app" never moved')
+def only_client_app_moved(shown: TabWithRow, held: Quarantine) -> None:
+    (line,) = held.held()
+    assert line.original == shown.tab.root / "client-app/node_modules"
+    assert line.held_at.exists() and not line.original.exists()
+    assert shown.unchanged(shown.tab.root / "app/node_modules")
+
+
+@then(
+    'the answer says that 1 thing moved and 1 stayed, and gives a reason for the one of "app" '
+    "and for nothing else"
+)
+def one_moved_one_stayed(emptied: dict[str, Any], shown: TabWithRow) -> None:
+    assert emptied["rows"] == _rows(moved=1, stayed=1)
+    assert emptied["refused"] == [
+        f"{shown.tab.root / 'app/node_modules'} sits in a folder that cannot be changed, "
+        "so it stayed where it is."
+    ]
+
+
+@then(
+    'the row "node_modules" is still in the list, for 1 folder, with the size of the one of "app"'
+)
+def row_for_app_alone(shown: TabWithRow) -> None:
+    row, stayed = shown.now(), shown.tab.root / "app/node_modules"
+    assert row is not None, "the row is gone"
+    assert (row["paths"], row["size_bytes"]) == ([str(stayed)], _size(stayed))
+
+
+@then("the basket shows one of the two folders, with that folder's own size")
+def basket_shows_one(shown: TabWithRow, replies: list[Any]) -> None:
+    (reply,) = replies
+    assert reply.status_code == 200, reply.text
+    (item,) = reply.json()["items"]
+    assert item["path"] in shown.row["paths"]
+    assert (item["whole"], item["size_bytes"]) == (True, _size(item["path"]))
+    assert item["verdict"] == "irreplaceable"
+
+
+@then('that one folder is in the Trash, and the other "src" never moved')
+def one_src_moved(shown: TabWithRow, held: Quarantine) -> None:
+    (line,) = held.held()
+    assert str(line.original) in shown.row["paths"]
+    assert line.held_at.exists() and not line.original.exists()
+    (other,) = [Path(path) for path in shown.row["paths"] if Path(path) != line.original]
+    assert shown.unchanged(other)
+
+
+@then('the row "source" is still in the list, for 1 folder')
+def source_for_one(shown: TabWithRow, held: Quarantine) -> None:
+    row = shown.now()
+    assert row is not None, "the row is gone"
+    (line,) = held.held()
+    (path,) = row["paths"]
+    assert Path(path) != line.original
 
 
 # ------------------------------------------- what the page shows afterwards ----
