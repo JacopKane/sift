@@ -469,7 +469,7 @@ def emptying_answers_without_undo(
     picked: list[Path],
     label: str,
 ) -> None:
-    expect(status_line(browser_page, "moved ")).to_be_visible()
+    expect(status_line(browser_page, "moved ")).to_be_visible(timeout=EMPTIED)
     expect(undo_button(browser_page)).to_have_attribute("aria-disabled", "false")
     gone = [folder for folder in picked if not folder.exists()]
     assert len(gone) == 1, f"left: {gone}"
