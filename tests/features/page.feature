@@ -41,14 +41,15 @@ Feature: The page in the browser
     Then Undo answers, and "node_modules" stays in the Trash panel and in its place
 
   @browser
-  Scenario: Undo and Empty do nothing while an emptying runs
+  Scenario: Undo, Empty and "Try again" do nothing while an emptying runs
     Given the demo machine has Downloads and Desktop but no Pictures, and there is no model key
     When I open sift
     And I pick Downloads, which holds the project "old-site"
-    And I put "node_modules" in the Trash panel and press Empty
+    Then the page says how many things went unjudged, and why
+    When I put "node_modules" in the Trash panel and press Empty
     And another sift holds the record until the count is over
-    Then the emptying waits, and Undo and Empty are off
-    And pressing Undo or Empty meanwhile sends nothing
+    Then the emptying waits, and Undo, Empty and "Try again" beside that message are off
+    And pressing Undo, Empty or "Try again" meanwhile sends nothing
     When the other sift lets go
     Then the emptying answers, and one "node_modules" is in the Trash with no Undo sent
 

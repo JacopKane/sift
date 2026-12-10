@@ -361,6 +361,10 @@ def empty_button(browser_page: BrowserPage) -> Locator:
     return browser_page.get_by_role("button", name=re.compile("^Empty"))
 
 
+def try_again_button(browser_page: BrowserPage) -> Locator:
+    return browser_page.get_by_role("alert").get_by_role("button", name="Try again")
+
+
 @when(parsers.parse('I put "{label}" in the Trash panel and press Empty'), target_fixture="picked")
 def put_in_and_press_empty(demo: Machine, browser_page: BrowserPage, label: str) -> list[Path]:
     """Every folder the row holds. One press takes one of them, so all must stay."""
@@ -433,19 +437,22 @@ def hold_until_the_count_is_over(
         pass
 
 
-@then("the emptying waits, and Undo and Empty are off")
+@then('the emptying waits, and Undo, Empty and "Try again" beside that message are off')
 def emptying_waits_and_buttons_off(browser_page: BrowserPage, picked: list[Path]) -> None:
     expect(undo_button(browser_page)).to_have_attribute("aria-disabled", "true")
     expect(empty_button(browser_page)).to_have_attribute("aria-disabled", "true")
+    expect(try_again_button(browser_page)).to_have_attribute("aria-disabled", "true")
     expect(status_line(browser_page, "moved ")).to_have_count(0)
     assert all(folder.is_dir() for folder in picked)
 
 
-@then("pressing Undo or Empty meanwhile sends nothing")
+@then('pressing Undo, Empty or "Try again" meanwhile sends nothing')
 def pressing_meanwhile_sends_nothing(browser_page: BrowserPage, requests_sent: list[str]) -> None:
     # Forced, because Playwright will not press what says it is off, and a person can.
     undo_button(browser_page).click(force=True)
     empty_button(browser_page).click(force=True)
+    # A survey now and the answer of the emptying would both draw the map.
+    try_again_button(browser_page).click(force=True)
     # A second count would show at once, and stay for five seconds.
     expect(status_line(browser_page, "Moving ")).to_have_count(0, timeout=1000)
     browser_page.wait_for_timeout(1000)
@@ -469,10 +476,6 @@ def emptying_answers_without_undo(
     # An Undo that went through after the emptying would have brought it back.
     assert list(demo.path(".Trash").glob(f"*-{label}")), "nothing is in the Trash"
     assert not [sent for sent in requests_sent if "/api/undo" in sent], requests_sent
-
-
-def try_again_button(browser_page: BrowserPage) -> Locator:
-    return browser_page.get_by_role("alert").get_by_role("button", name="Try again")
 
 
 @when('another sift holds the record, and I press "Try again" beside that reason')

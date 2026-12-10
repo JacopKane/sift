@@ -323,6 +323,8 @@
 	}
 
 	function tryAgain() {
+		// A survey now and the answer of the emptying would both draw the map.
+		if (moving) return;
 		if (undoSaidIt) alone(undo);
 		else if (surveyedRoot) survey(surveyedRoot);
 		else restart();
@@ -456,7 +458,7 @@
 							onclick={tryAgain}
 							class="shrink-0 rounded-md border px-2 py-1 text-[12px] transition-colors not-aria-disabled:hover:bg-[var(--hover)] aria-disabled:opacity-40"
 							style="border-color: var(--edge-strong)"
-							aria-disabled={undoSaidIt && moving}
+							aria-disabled={moving}
 						>
 							Try again
 						</button>
