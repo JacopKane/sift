@@ -250,6 +250,16 @@ def press_empty(client: httpx2.Client, root: Path, basket: dict[str, Any]) -> An
     return client.post("/api/basket/empty", params={"root": str(root)}, json={"shown": shown})
 
 
+def shown_by(row: dict[str, Any]) -> dict[str, Any]:
+    """What a press on *row* sends along, as the real page does, so sift can tell it from
+    a newer row."""
+    return {
+        "size_bytes": row["size_bytes"],
+        "excluding": row["excluding"],
+        "folders": len(row["paths"]),
+    }
+
+
 class OpenPage:
     """The page with one survey on it, and the presses a person can make there."""
 
@@ -287,8 +297,7 @@ class OpenPage:
         return found[0]
 
     def press_plus(self, row: dict[str, Any]) -> Any:
-        shown = {"size_bytes": row["size_bytes"], "excluding": row["excluding"]}
-        return self.take(row["paths"][0], taking="row", **shown)
+        return self.take(row["paths"][0], taking="row", **shown_by(row))
 
     def take(self, path: str | Path, taking: str | None, **shown: Any) -> Any:
         self.before = self.before or layout(self.root)

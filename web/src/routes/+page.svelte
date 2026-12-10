@@ -224,7 +224,8 @@
 			path,
 			taking,
 			size_bytes: row?.size_bytes,
-			excluding: row?.excluding
+			excluding: row?.excluding,
+			folders: row?.paths.length
 		});
 		// One at a time. Each answer is the whole basket, so an older one that came last
 		// would show fewer things than sift holds, and Empty would be refused.

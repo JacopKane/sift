@@ -24,7 +24,7 @@ from sift.plan import build_plan
 from sift.quarantine import Quarantine, size_of
 from sift.survey import candidates_for_model
 from tests.machine import KB, Machine
-from tests.steps.conftest import CallCounter, OpenPage, layout, tree_of
+from tests.steps.conftest import CallCounter, OpenPage, layout, shown_by, tree_of
 
 scenarios("classify.feature")
 
@@ -339,9 +339,8 @@ def press_plus_on_each(
     def press_plus(spelled: str) -> Any:
         # When it has no row, this is what the page would show if the answer had made one.
         size = size_of(Path(spelled)) if Path(spelled).is_absolute() else 0
-        row = rows.get(spelled, {"size_bytes": size, "excluding": []})
-        shown = {"size_bytes": row["size_bytes"], "excluding": row["excluding"]}
-        return asked.page.take(spelled, taking="row", **shown)
+        row = rows.get(spelled, {"size_bytes": size, "excluding": [], "paths": [spelled]})
+        return asked.page.take(spelled, taking="row", **shown_by(row))
 
     return [(spelled, press_plus(spelled)) for spelled in odd_ones]
 

@@ -80,6 +80,9 @@ class Basketed(BaseModel):
     excluding: list[Path] | None = None
     """What the row on the page leaves alone, for the same reason."""
 
+    folders: int | None = None
+    """How many folders the row on the page stands for, for the same reason."""
+
 
 class Dropped(BaseModel):
     """A folder the browser walked itself.
@@ -271,7 +274,8 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
             if request.taking == "row":
                 plan = surveys.plans.get(str(Path(request.root).expanduser()))
                 # All of them are built first, so a folder that left the survey adds none.
-                items = items_for_row(tree, plan, path, request.size_bytes, request.excluding)
+                shown = (request.size_bytes, request.excluding, request.folders)
+                items = items_for_row(tree, plan, path, *shown)
                 for item in items:
                     basket.add(item)
             elif request.taking == "folder":

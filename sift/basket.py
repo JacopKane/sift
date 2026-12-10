@@ -113,19 +113,22 @@ def items_for_row(
     path: Path,
     size_bytes: int | None,
     excluding: list[Path] | None,
+    folders: int | None,
 ) -> list[Item]:
     """Build the basket items that take exactly what the plan's row for *path* says.
 
-    Raises KeyError when the last plan has no such row of *size_bytes* that leaves
-    *excluding* alone, which is what the page shows. Path and size are not enough. When
-    something the row leaves alone was away during a newer survey, the newer row can
-    have the same path and size, and would take it.
+    Raises KeyError when the last plan has no such row of *size_bytes* and *folders*
+    that leaves *excluding* alone, which is what the page shows. Path and size are not
+    enough. When something the row leaves alone was away during a newer survey, the
+    newer row can have the same path and size, and would take it. A newer row can also
+    hold one more folder at the same size, and a press takes every folder of it.
     """
+    shown = (size_bytes, excluding, folders)
     row = next(
         (
             row
             for row in ([*plan.proposals, *plan.irreplaceable] if plan else [])
-            if path in row.paths and (row.size_bytes, row.excluding) == (size_bytes, excluding)
+            if path in row.paths and (row.size_bytes, row.excluding, len(row.paths)) == shown
         ),
         None,
     )
