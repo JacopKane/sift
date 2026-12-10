@@ -420,6 +420,56 @@ def undo_answers_and_it_stays(
     assert not [sent for sent in requests_sent if "/api/basket/empty" in sent]
 
 
+@when("another sift holds the record until the count is over")
+def hold_until_the_count_is_over(
+    browser_page: BrowserPage, other_sift: OtherSift, requests_sent: list[str]
+) -> None:
+    other_sift.hold()
+    # Ten seconds, because the count before it takes five.
+    with browser_page.expect_request(
+        lambda request: "/api/basket/empty" in request.url, timeout=10_000
+    ):
+        pass
+
+
+@then("the emptying waits, and Undo and Empty are off")
+def emptying_waits_and_buttons_off(browser_page: BrowserPage, picked: list[Path]) -> None:
+    expect(undo_button(browser_page)).to_have_attribute("aria-disabled", "true")
+    expect(empty_button(browser_page)).to_have_attribute("aria-disabled", "true")
+    expect(status_line(browser_page, "moved ")).to_have_count(0)
+    assert all(folder.is_dir() for folder in picked)
+
+
+@then("pressing Undo or Empty meanwhile sends nothing")
+def pressing_meanwhile_sends_nothing(browser_page: BrowserPage, requests_sent: list[str]) -> None:
+    # Forced, because Playwright will not press what says it is off, and a person can.
+    undo_button(browser_page).click(force=True)
+    empty_button(browser_page).click(force=True)
+    # A second count would show at once, and stay for five seconds.
+    expect(status_line(browser_page, "Moving ")).to_have_count(0, timeout=1000)
+    browser_page.wait_for_timeout(1000)
+    asked = [sent for sent in requests_sent if "/api/" in sent]
+    assert len(asked) == 1, asked
+    assert asked[0].startswith(f"POST {browser_page.url}api/basket/empty?"), asked
+
+
+@then(parsers.parse('the emptying answers, and one "{label}" is in the Trash with no Undo sent'))
+def emptying_answers_without_undo(
+    demo: Machine,
+    browser_page: BrowserPage,
+    requests_sent: list[str],
+    picked: list[Path],
+    label: str,
+) -> None:
+    expect(status_line(browser_page, "moved ")).to_be_visible()
+    expect(undo_button(browser_page)).to_have_attribute("aria-disabled", "false")
+    gone = [folder for folder in picked if not folder.exists()]
+    assert len(gone) == 1, f"left: {gone}"
+    # An Undo that went through after the emptying would have brought it back.
+    assert list(demo.path(".Trash").glob(f"*-{label}")), "nothing is in the Trash"
+    assert not [sent for sent in requests_sent if "/api/undo" in sent], requests_sent
+
+
 # ---------------------------------------------------------------- recording ----
 
 
