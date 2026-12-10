@@ -37,6 +37,7 @@ from sift.quarantine import (
     Reclaimed,
     Wanted,
     _rename,
+    _rename_if_free,
     _restore,
     native_bin,
     size_of,
@@ -2811,3 +2812,52 @@ def mine_back_and_his_kept(race: Race, held: Quarantine, undone: Receipt) -> Non
         assert _is_mine(place, race.inodes[place], race.words[place])
     what_he_put_is_there(race)
     assert held.held() == []
+
+
+class AppInTheGap:
+    """An app that saves a file at the target in the gap between a look and a plain rename.
+
+    Both breakpoints above stop sift before it calls _rename_if_free, so the look that
+    a disk without renamex_np falls back to refuses there too. Only this one tells the
+    one-step rename from a look and a plain rename.
+    """
+
+    def __init__(self) -> None:
+        self.saved: dict[Path, bytes] = {}
+        self.breakpoint = EachTimeBefore(
+            _rename_if_free, at="os.rename(source, target)", meanwhile=self._save
+        )
+
+    def _save(self, held_there: dict[str, Any]) -> None:
+        target: Path = held_there["target"]
+        self.saved[target] = f"what the app saved as {target.name}".encode()
+        _save_only_if_free(target, self.saved[target])
+
+
+@given(
+    "an app that saves a file in its place just after a look finds the place free "
+    "and before a plain rename",
+    target_fixture="app_in_the_gap",
+)
+def app_in_the_gap() -> AppInTheGap:
+    only_on_a_mac("only macOS has renamex_np, so elsewhere sift always looks first")
+    return AppInTheGap()
+
+
+@when("I undo while that app waits for the plain rename", target_fixture="undone")
+def undo_while_the_app_waits(held: Quarantine, app_in_the_gap: AppInTheGap) -> Receipt:
+    return app_in_the_gap.breakpoint.run(held.undo)
+
+
+@then("whatever the app saved is still there, with what the app wrote")
+def what_the_app_saved_in_the_gap(app_in_the_gap: AppInTheGap) -> None:
+    for place, words in app_in_the_gap.saved.items():
+        assert place.read_bytes() == words, f"sift replaced what the app saved at {place}"
+
+
+@then("sift never took the look and the plain rename, and the thing is back where it was")
+def never_took_the_plain_rename(
+    app_in_the_gap: AppInTheGap, moved_away: SinceThen, held: Quarantine, undone: Receipt
+) -> None:
+    assert app_in_the_gap.breakpoint.arrivals == 0
+    thing_is_back(moved_away, held, undone)

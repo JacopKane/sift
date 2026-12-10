@@ -501,6 +501,13 @@ Feature: Reclaiming space, reversibly
     When I undo
     Then every file of mine is in its old place, and everything he put in the Trash is still there
 
+  Scenario: Undo on the home disk moves in one step and leaves no gap after a look
+    Given this sift moved "Documents/contract-signed.pdf" to the Trash
+    And an app that saves a file in its place just after a look finds the place free and before a plain rename
+    When I undo while that app waits for the plain rename
+    Then whatever the app saved is still there, with what the app wrote
+    And sift never took the look and the plain rename, and the thing is back where it was
+
   Scenario: A private folder that undo has to make again is private again
     Given a private folder "Documents/letters", and I emptied "drafts" out of it
     And after that the private folder was deleted
