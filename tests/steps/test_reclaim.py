@@ -46,6 +46,7 @@ from tests.older_sift.quarantine import Reclaimed as OlderReclaimed
 from tests.steps.conftest import (
     SIFTS_OWN,
     OpenPage,
+    StopAt,
     busy_with,
     layout,
     only_on_a_mac,
@@ -2295,7 +2296,7 @@ def still_with_its_line(since_then: SinceThen, held: Quarantine) -> None:
 def folder_and_record(machine: Machine, tmp_path_factory: pytest.TempPathFactory) -> Quarantine:
     ours = machine.path(".sift")
     for number in range(5000):
-        # Each in a folder of its own, or measuring would be over too soon.
+        # Each in a folder of its own, so it still measures while the other sift goes on.
         own_folder = machine.path("Big") / f"{number:04d}"
         own_folder.mkdir(parents=True)
         (own_folder / "photo.txt").write_text("the only copy")
@@ -2317,13 +2318,16 @@ def take_both_meanwhile(machine: Machine, held: Quarantine) -> Receipt:
             assert other.reclaim(thing).moved
 
     both = [Wanted(path=machine.path("Big")), Wanted(path=held.record_path)]
+    # It measures the folder before it looks at the record, so the record it looks at is
+    # the one the other sift has just put in place of the one it knew.
+    measuring = StopAt(size_of)
     with ThreadPoolExecutor() as pool:
-        taking_both = pool.submit(held.reclaim_all, both)
-        # By now it has looked at the record. Each emptying of the other sift replaces that one.
-        until_they_wait(size_of, taking_both)
-        pool.submit(empty, small[:1]).result(timeout=60)
-        # It must still be measuring, or it looked at the record before that was replaced.
-        until_they_wait(size_of, taking_both)
+        taking_both = pool.submit(measuring.run, held.reclaim_all, both)
+        try:
+            measuring.until_it_arrives(taking_both)
+            pool.submit(empty, small[:1]).result(timeout=60)
+        finally:
+            measuring.go_on()
         pool.submit(empty, small[1:]).result(timeout=60)
         receipt = taking_both.result(timeout=60)
     _, after_caches, *_ = [line.original for line in held.held()]
