@@ -16,11 +16,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import deque
 from collections.abc import Iterator
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from playwright.sync_api import Locator, Request, expect, sync_playwright
@@ -512,6 +515,94 @@ def undo_answers_once(
     assert [sent for sent in requests_sent if "/api/" in sent] == [
         f"POST {browser_page.url}api/undo"
     ]
+
+
+# ------------------------------------------------ a link on another website ----
+
+
+class OtherWebsite(NamedTuple):
+    address: str
+    sift: str
+    link: str
+    """Sift's address with Downloads in it, which the website links to."""
+
+
+@given(
+    "sift runs on it, and another website has a link to sift with Downloads in it",
+    target_fixture="other_website",
+)
+def sift_and_another_website(demo: Machine, scratch: Path) -> Iterator[OtherWebsite]:
+    """A real page on a real server. Only its name differs from sift's, as a website's does."""
+    folder = scratch / "other-website"
+    folder.mkdir()
+    serve = partial(SimpleHTTPRequestHandler, directory=str(folder))
+    with sift_on(demo.root) as sift, ThreadingHTTPServer(("127.0.0.1", 0), serve) as website:
+        link = f"{sift}?root={quote(str(demo.path('Downloads')))}"
+        (folder / "index.html").write_text(f'<a href="{link}">Free up your disk</a>')
+        # After the page has loaded, and with no click, as a page can do to its own tab.
+        goes = f'setTimeout(() => (location.href = "{link}"), 100)'
+        (folder / "sends.html").write_text(
+            f'<script>addEventListener("load", () => {goes})</script>'
+        )
+        serving = threading.Thread(target=website.serve_forever)
+        serving.start()
+        try:
+            # Sift is at 127.0.0.1, so to the browser this name is another website.
+            yield OtherWebsite(f"http://localhost:{website.server_port}/", sift, link)
+        finally:
+            website.shutdown()
+            serving.join()
+
+
+@when(parsers.parse("I open that website, and {how_i_get_to_sift}"))
+def open_the_website(
+    browser_page: BrowserPage,
+    other_website: OtherWebsite,
+    requests_sent: list[str],
+    how_i_get_to_sift: str,
+) -> None:
+    """`requests_sent` is asked for here, so it listens before the tab goes to sift."""
+    if how_i_get_to_sift == "I click the link":
+        browser_page.goto(other_website.address)
+        browser_page.get_by_role("link", name="Free up your disk").click()
+    elif how_i_get_to_sift == "the website sends the tab by itself":
+        browser_page.goto(f"{other_website.address}sends.html")
+    else:
+        raise AssertionError(f"nothing does {how_i_get_to_sift!r}")
+    browser_page.wait_for_url(re.compile(f"^{re.escape(other_website.sift)}"))
+
+
+@then("I am on sift's first screen, and its address names no folder")
+def on_the_first_screen(browser_page: BrowserPage, other_website: OtherWebsite) -> None:
+    places = browser_page.get_by_role("region", name="Drop a folder to analyse")
+    expect(places).to_contain_text("Where should I look?")
+    expect(places.get_by_role("button", name=re.compile("^Downloads"))).to_be_visible()
+    assert browser_page.url == other_website.sift
+
+
+@then("sift was never asked to survey")
+def never_asked_to_survey(browser_page: BrowserPage, requests_sent: list[str]) -> None:
+    # One second, so a request that came late would be in the list too.
+    browser_page.wait_for_timeout(1000)
+    # The first screen asks for the places. That request shows the list was listening
+    # when sift's page loaded, so an empty list cannot pass for "never asked".
+    assert [sent for sent in requests_sent if "/api/places" in sent], requests_sent
+    assert not [sent for sent in requests_sent if "/api/survey" in sent], requests_sent
+
+
+@when("I type the same address myself")
+def type_the_same_address(browser_page: BrowserPage, other_website: OtherWebsite) -> None:
+    browser_page.goto(other_website.link)
+
+
+@then("sift surveys Downloads at once")
+def surveys_downloads_at_once(
+    demo: Machine, browser_page: BrowserPage, requests_sent: list[str]
+) -> None:
+    # Without a key the survey ends on this notice, and nothing was clicked to get it.
+    expect(browser_page.get_by_role("alert")).to_contain_text("things went unjudged")
+    asked = [urlsplit(sent.split(" ", 1)[1]) for sent in requests_sent if "/api/survey" in sent]
+    assert [parse_qs(address.query)["root"] for address in asked] == [[str(demo.path("Downloads"))]]
 
 
 # ---------------------------------------------------------------- recording ----
