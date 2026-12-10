@@ -32,6 +32,7 @@ from tests.steps.conftest import (
     only_on_a_mac,
     press_empty,
     run,
+    shown_by,
     small_enough_to_be_loose,
     until_they_wait,
 )
@@ -66,8 +67,7 @@ def browser_baskets(
             "root": str(machine.root),
             "path": path,
             "taking": "row",
-            "size_bytes": row["size_bytes"],
-            "excluding": row["excluding"],
+            **shown_by(row),
         },
     )
 
@@ -617,7 +617,9 @@ def press_plus_in_the_old_tab(old_tab: OpenPage) -> list[Any]:
     row = _row_of_app(old_tab)
     # The second press is the one a page sends that was opened before sift was
     # updated. It does not say what the row leaves alone.
-    unsaid = old_tab.take(row["paths"][0], taking="row", size_bytes=row["size_bytes"])
+    unsaid = old_tab.take(
+        row["paths"][0], taking="row", size_bytes=row["size_bytes"], folders=len(row["paths"])
+    )
     return [old_tab.press_plus(row), unsaid]
 
 
@@ -843,6 +845,50 @@ def source_for_one(shown: TabWithRow, held: Quarantine) -> None:
     assert Path(path) != line.original
 
 
+@given(
+    'since then a third project got a "node_modules", "client-app" lost as many bytes '
+    "of its own, and another tab surveyed again"
+)
+def third_project_same_size(client: TestClient, held: Quarantine, shown: TabWithRow) -> None:
+    added = 200 * KB
+    third = shown.tab.root / "third"
+    (third / "node_modules").mkdir(parents=True)
+    (third / "package.json").write_bytes(b"{}")
+    (third / "node_modules" / "x.js").write_bytes(b"x" * added)
+    shrunk = shown.tab.root / "client-app" / "node_modules" / "lodash" / "index.js"
+    os.truncate(shrunk, shrunk.stat().st_size - added)
+    other_tab = OpenPage(client, held, shown.tab.root)
+    other_tab.survey(judged=[])
+    (newer,) = [row for row in other_tab.rows() if row["label"] == "node_modules"]
+    # Or the size alone would tell the two apart, and this would show nothing.
+    assert len(newer["paths"]) == 3
+    assert newer["size_bytes"] == shown.row["size_bytes"]
+    shown.tab.before = layout(shown.tab.root)
+
+
+@when(
+    "I press + on that row, and so does a page that was open before sift counted folders",
+    target_fixture="replies",
+)
+def press_plus_also_without_a_count(shown: TabWithRow) -> list[Any]:
+    row = shown.row
+    uncounted = {"size_bytes": row["size_bytes"], "excluding": row["excluding"]}
+    return [
+        shown.tab.press_plus(row),
+        shown.tab.take(row["paths"][0], taking="row", **uncounted),
+    ]
+
+
+@then("the basket stays empty, and nothing in Sites moved")
+def basket_empty_and_sites_as_it_was(shown: TabWithRow, held: Quarantine) -> None:
+    # Not with tab.empty(), which would give this tab a new list. It has to keep the old one.
+    emptied = shown.tab.press_empty()
+    assert emptied.status_code == 200, emptied.text
+    assert emptied.json()["moved"] == [] and emptied.json()["refused"] == [], "something moved"
+    assert layout(shown.tab.root) == shown.tab.before
+    assert held.held() == []
+
+
 # ------------------------------------------- what the page shows afterwards ----
 
 
@@ -945,8 +991,7 @@ def _survey_and_pick(tab: OpenPage, machine: Machine, label: str) -> None:
     tab.survey(judged=[] if label in ("node_modules", "target") else [label])
     path = str(machine.path(PICKED[label]))
     (row,) = [row for row in tab.rows() if path in row["paths"]]
-    shown = {"size_bytes": row["size_bytes"], "excluding": row["excluding"]}
-    assert tab.take(path, taking="row", **shown).status_code == 200
+    assert tab.take(path, taking="row", **shown_by(row)).status_code == 200
 
 
 @given(

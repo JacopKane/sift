@@ -179,6 +179,14 @@ Feature: What the browser can do
     Then that one folder is in the Trash, and the other "src" never moved
     And the row "source" is still in the list, for 1 folder
 
+  Scenario: A tab that shows a row with another number of folders takes nothing
+    Given a project "app" with its own node_modules
+    And a tab that shows one row "node_modules" for both projects in Sites
+    And since then a third project got a "node_modules", "client-app" lost as many bytes of its own, and another tab surveyed again
+    When I press + on that row, and so does a page that was open before sift counted folders
+    Then sift answers that the row is out of date and to survey again
+    And the basket stays empty, and nothing in Sites moved
+
   Scenario: The browser can ask for duplicates
     Given a file "Downloads/report.pdf" holding "quarterly numbers"
     And a file "Archive/report-final.pdf" holding "quarterly numbers"
