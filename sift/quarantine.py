@@ -13,6 +13,7 @@ can be taken back.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import fcntl
 import json
@@ -26,7 +27,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
-from functools import partial
+from functools import cache, partial
 from itertools import accumulate, groupby
 from operator import itemgetter
 from pathlib import Path
@@ -47,6 +48,9 @@ OLDER_NUMBERS = 10_000
 
 OURS = Path.home() / ".sift"
 """Where the record lives when the bin is not ours to put files in."""
+
+RENAME_EXCL = 0x00000004
+"""From <sys/stdio.h> on macOS. renamex_np then refuses when anything is at the target."""
 
 
 def native_bin() -> Path:
@@ -442,8 +446,9 @@ class Quarantine:
             self._remove_empty_folders(slot)
 
         if moved != planned:
-            # When this fails, the extra lines name things that are not in the bin.
-            # Undo leaves those alone, and everything that moved has its line.
+            # When this fails, the extra lines name things that never moved. Their place
+            # in the bin is empty, or holds what somebody else put there first. Undo
+            # leaves both alone by the inode, and everything that moved has its line.
             with suppress(_CannotWriteRecord):
                 self._write([*lines, *moved], folder)
         return moved, stayed, complaints
@@ -835,13 +840,49 @@ def _rename(
         if (seen.st_dev, seen.st_ino) in places_of_the_record:
             return _holds_the_record(item.thing)
         line.held_at.parent.mkdir(parents=True, exist_ok=True)
-        # A rename replaces a file without asking.
-        if seen_at(line.held_at) is not None:
-            return _no_safe_place(item.thing)
-        os.rename(item.thing, line.held_at)
+    except OSError as failure:
+        return _why_it_stayed(item.thing, failure)
+    try:
+        _rename_if_free(item.thing, line.held_at)
+    except FileExistsError:
+        # Somebody else put something there after the name was picked.
+        return _no_safe_place(item.thing)
     except OSError as failure:
         return _why_it_stayed(item.thing, failure)
     return None
+
+
+@cache
+def _renamex_np() -> Any:
+    """The Mac's own rename that can refuse to replace, or None on another system."""
+    if platform.system() != "Darwin":
+        return None
+    renamex_np = ctypes.CDLL(None, use_errno=True).renamex_np
+    renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    renamex_np.restype = ctypes.c_int
+    return renamex_np
+
+
+def _rename_if_free(source: Path, target: Path) -> None:
+    """Rename in one step, and raise FileExistsError when anything is at *target*.
+
+    A look first and a plain rename after leave a gap. Whatever an app saves at *target*
+    in that gap, the rename replaces without asking, and nobody is told.
+    """
+    renamex_np = _renamex_np()
+    if renamex_np is not None:
+        if renamex_np(os.fsencode(source), os.fsencode(target), RENAME_EXCL) == 0:
+            return
+        number = ctypes.get_errno()
+        # exFAT cannot do it, and the Trash on a stick can be on exFAT. The app's own
+        # Trash is on the home disk, which can.
+        if number != errno.ENOTSUP:
+            raise OSError(number, os.strerror(number), str(source), None, str(target))
+    if seen_at(target) is not None:
+        raise FileExistsError(
+            errno.EEXIST, os.strerror(errno.EEXIST), str(source), None, str(target)
+        )
+    os.rename(source, target)
 
 
 def _newest_first(lines: list[Reclaimed]) -> list[Reclaimed]:
@@ -898,7 +939,7 @@ def _restore(entry: Reclaimed) -> str | None:
     """
     taken = f"{entry.original} stayed in the Trash, because something is in its place."
     try:
-        there = seen_at(entry.original)
+        seen_at(entry.original)
     except OSError:
         return (
             f"{entry.original} stayed in the Trash, because sift cannot tell what is in its place."
@@ -907,13 +948,25 @@ def _restore(entry: Reclaimed) -> str | None:
     if why_not_there:
         return f"{entry.original} stayed in the Trash, because {why_not_there}"
 
-    if there is not None and not stat.S_ISDIR(there.st_mode):
-        return taken
-
     mode = 0o777 if entry.parent_mode is None else entry.parent_mode
     try:
+        # Outside the try below, because a file in the place of the folder is no answer
+        # that something is in the place of the thing.
         entry.original.parent.mkdir(mode=mode, parents=True, exist_ok=True)
-        os.rename(entry.held_at, entry.original)
+        try:
+            _rename_if_free(entry.held_at, entry.original)
+        except FileExistsError:
+            # Asked of the thing in the Trash and not of the old place, because what is
+            # there can have changed since. A link to a folder is no folder.
+            if not stat.S_ISDIR(os.lstat(entry.held_at).st_mode):
+                return taken
+            # Only an empty folder makes room for a folder. A rename refuses any other.
+            try:
+                os.rename(entry.held_at, entry.original)
+            except OSError as failure:
+                if failure.errno in (errno.ENOTEMPTY, errno.EISDIR, errno.ENOTDIR):
+                    return taken
+                raise
     except OSError as failure:
         if failure.errno in (errno.ENOTEMPTY, errno.EISDIR):
             return taken

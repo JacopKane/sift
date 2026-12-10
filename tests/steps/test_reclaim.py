@@ -36,6 +36,8 @@ from sift.quarantine import (
     Receipt,
     Reclaimed,
     Wanted,
+    _rename,
+    _restore,
     native_bin,
     size_of,
 )
@@ -45,6 +47,7 @@ from tests.older_sift.quarantine import Quarantine as OlderQuarantine
 from tests.older_sift.quarantine import Reclaimed as OlderReclaimed
 from tests.steps.conftest import (
     SIFTS_OWN,
+    EachTimeBefore,
     OpenPage,
     StopAt,
     busy_with,
@@ -2604,4 +2607,207 @@ def stick_is_in_again(stick: Stick, held: Quarantine) -> Receipt:
 def photo_is_back(stick: Stick, held: Quarantine, undone: Receipt) -> None:
     assert undone.refused == undone.gone == []
     assert (stick.place / "beach.jpg").read_text() == "the only copy"
+    assert held.held() == []
+
+
+# ------------------------------------------- nothing is replaced in that very instant ----
+
+
+def _save_only_if_free(place: Path, words: bytes) -> None:
+    """Save as an app does that never replaces anything itself."""
+    with place.open("xb") as file:
+        file.write(words)
+
+
+def _is_mine(place: Path, inode: int, words: bytes) -> bool:
+    """Whether the very file is there, and not only one with the same words."""
+    seen = place.lstat()
+    return stat.S_ISREG(seen.st_mode) and seen.st_ino == inode and place.read_bytes() == words
+
+
+@given("after that another file with words of its own was saved in its place")
+def another_file_in_its_place(moved_away: SinceThen) -> None:
+    _save_only_if_free(moved_away.place, b"saved by an app since then")
+
+
+@then("that file still has its own words")
+def that_file_has_its_words(moved_away: SinceThen) -> None:
+    assert moved_away.place.read_bytes() == b"saved by an app since then"
+
+
+@when("that file is put aside, and I undo", target_fixture="undone")
+def that_file_put_aside(moved_away: SinceThen, held: Quarantine) -> Receipt:
+    moved_away.place.rename(moved_away.place.with_name("put aside"))
+    return held.undo()
+
+
+@dataclass
+class Race:
+    """Loose files of mine, and what another program does just as sift moves them."""
+
+    inodes: dict[Path, int]
+    words: dict[Path, bytes]
+    held_at: dict[Path, Path] = field(default_factory=dict)
+
+    theirs: dict[Path, bytes] = field(default_factory=dict)
+    """What the other program saved, by where it saved it."""
+
+    first_at: dict[Path, Path] = field(default_factory=dict)
+    """Each file of mine where the other program was first, and where that was."""
+
+    @property
+    def every_second(self) -> list[Path]:
+        return sorted(self.words)[1::2]
+
+    def others(self) -> list[Path]:
+        return [place for place in self.words if place not in self.first_at]
+
+
+@given(
+    parsers.re(r"6 loose files in Downloads, (?P<how>and I emptied them|each picked by itself)"),
+    target_fixture="race",
+)
+def six_loose_files(machine: Machine, held: Quarantine, how: str) -> Race:
+    race = Race({}, {})
+    for number in range(6):
+        place = machine.path(f"Downloads/notes-{number}.txt")
+        race.words[place] = f"the only copy of notes {number}".encode()
+        place.write_bytes(race.words[place])
+        race.inodes[place] = place.lstat().st_ino
+    if how == "and I emptied them":
+        receipt = held.reclaim_all([Wanted(path=place) for place in race.words])
+        race.held_at = {line.original: line.held_at for line in receipt.moved}
+        assert set(race.held_at) == set(race.words)
+    return race
+
+
+@given(
+    "an app that saves a new file in the place of every second one, "
+    "each time just as Undo moves it back",
+    target_fixture="other_program",
+)
+def app_that_saves_meanwhile(race: Race) -> EachTimeBefore:
+    def save(held_there: dict[str, Any]) -> None:
+        place = held_there["entry"].original
+        if place in race.every_second:
+            race.theirs[place] = f"what the app saved as {place.name}".encode()
+            _save_only_if_free(place, race.theirs[place])
+            race.first_at[place] = place
+
+    return EachTimeBefore(_restore, at="(entry.held_at, entry.original)", meanwhile=save)
+
+
+@when("I undo while that app runs", target_fixture="undone")
+def undo_while_the_app_runs(held: Quarantine, other_program: EachTimeBefore) -> Receipt:
+    undone = other_program.run(held.undo)
+    assert other_program.arrivals == 6
+    return undone
+
+
+@then("every file that the app saved is still there, with what the app wrote")
+def what_the_app_saved_is_there(race: Race) -> None:
+    assert len(race.theirs) == 3
+    for place, words in race.theirs.items():
+        assert place.read_bytes() == words
+
+
+@then(
+    "where the app was first, the old file is still in the Trash with its line, "
+    "and the answer says that something is in its place"
+)
+def old_files_still_held(race: Race, held: Quarantine, undone: Receipt) -> None:
+    assert _lines(held) == {place: race.held_at[place] for place in race.first_at}
+    for place in race.first_at:
+        assert _is_mine(race.held_at[place], race.inodes[place], race.words[place])
+    assert sorted(undone.refused) == sorted(
+        f"{place} {WORDS['that something is in its place']}" for place in race.first_at
+    )
+    assert undone.gone == []
+
+
+@then("every other file is back where it was")
+def every_other_file_is_back(race: Race) -> None:
+    assert len(race.others()) == 3
+    for place in race.others():
+        assert _is_mine(place, race.inodes[place], race.words[place])
+        assert not race.held_at[place].exists()
+
+
+@when("the app's files are put aside, and I undo", target_fixture="undone")
+def apps_files_put_aside(race: Race, held: Quarantine) -> Receipt:
+    for place in race.theirs:
+        place.rename(place.with_name(f"{place.name} from the app"))
+    return held.undo()
+
+
+@then("all 6 files are back where they were, and quarantine is empty")
+def all_six_are_back(race: Race, held: Quarantine, undone: Receipt) -> None:
+    assert undone.refused == undone.gone == []
+    for place in race.words:
+        assert _is_mine(place, race.inodes[place], race.words[place])
+    assert held.held() == []
+
+
+@given(
+    "somebody who puts a file of his own in the Trash under the name sift is about to use "
+    "for every second one, each time just as sift moves it",
+    target_fixture="other_program",
+)
+def somebody_puts_files_in_the_trash(race: Race) -> EachTimeBefore:
+    def put(held_there: dict[str, Any]) -> None:
+        line: Reclaimed = held_there["line"]
+        if line.original in race.every_second:
+            race.theirs[line.held_at] = f"his own file, as {line.held_at.name}".encode()
+            _save_only_if_free(line.held_at, race.theirs[line.held_at])
+            race.first_at[line.original] = line.held_at
+
+    return EachTimeBefore(_rename, at="(item.thing, line.held_at)", meanwhile=put)
+
+
+@when("I empty them while he does that", target_fixture="receipt")
+def empty_while_he_does_that(
+    race: Race, held: Quarantine, other_program: EachTimeBefore
+) -> Receipt:
+    receipt = other_program.run(held.reclaim_all, [Wanted(path=place) for place in race.words])
+    assert other_program.arrivals == 6
+    return receipt
+
+
+@then("everything he put in the Trash is still there, with what he wrote")
+def what_he_put_is_there(race: Race) -> None:
+    assert len(race.theirs) == 3
+    for place, words in race.theirs.items():
+        assert place.read_bytes() == words
+
+
+@then(
+    "where he was first, my file never moved, has no line, and the receipt says that it "
+    "has no safe place in the Trash"
+)
+def where_he_was_first(race: Race, held: Quarantine, receipt: Receipt) -> None:
+    for place in race.first_at:
+        assert _is_mine(place, race.inodes[place], race.words[place])
+    assert not set(race.first_at) & set(_lines(held))
+    assert sorted(receipt.refused) == sorted(
+        f"{place} has no safe place in the Trash, so it stayed where it is."
+        for place in race.first_at
+    )
+
+
+@then("every other file of mine is in the Trash with its line")
+def every_other_file_held(race: Race, held: Quarantine) -> None:
+    lines = _lines(held)
+    assert len(race.others()) == 3
+    assert set(lines) == set(race.others())
+    for place in race.others():
+        assert _is_mine(lines[place], race.inodes[place], race.words[place])
+        assert not place.exists()
+
+
+@then("every file of mine is in its old place, and everything he put in the Trash is still there")
+def mine_back_and_his_kept(race: Race, held: Quarantine, undone: Receipt) -> None:
+    assert undone.refused == undone.gone == []
+    for place in race.words:
+        assert _is_mine(place, race.inodes[place], race.words[place])
+    what_he_put_is_there(race)
     assert held.held() == []

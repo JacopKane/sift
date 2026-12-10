@@ -472,6 +472,35 @@ Feature: Reclaiming space, reversibly
     When that folder is put aside, and I undo
     Then the thing is back where it was
 
+  Scenario: A file does not go where another file is by now
+    Given this sift moved "Documents/contract-signed.pdf" to the Trash
+    And after that another file with words of its own was saved in its place
+    When I undo
+    Then that file still has its own words
+    And the thing is still in the Trash with its line, because something is in its place
+    When that file is put aside, and I undo
+    Then the thing is back where it was
+
+  Scenario: Undo never replaces a file that an app saves at that very moment
+    Given 6 loose files in Downloads, and I emptied them
+    And an app that saves a new file in the place of every second one, each time just as Undo moves it back
+    When I undo while that app runs
+    Then every file that the app saved is still there, with what the app wrote
+    And where the app was first, the old file is still in the Trash with its line, and the answer says that something is in its place
+    And every other file is back where it was
+    When the app's files are put aside, and I undo
+    Then all 6 files are back where they were, and quarantine is empty
+
+  Scenario: Empty never replaces what somebody puts in the Trash at that very moment
+    Given 6 loose files in Downloads, each picked by itself
+    And somebody who puts a file of his own in the Trash under the name sift is about to use for every second one, each time just as sift moves it
+    When I empty them while he does that
+    Then everything he put in the Trash is still there, with what he wrote
+    And where he was first, my file never moved, has no line, and the receipt says that it has no safe place in the Trash
+    And every other file of mine is in the Trash with its line
+    When I undo
+    Then every file of mine is in its old place, and everything he put in the Trash is still there
+
   Scenario: A private folder that undo has to make again is private again
     Given a private folder "Documents/letters", and I emptied "drafts" out of it
     And after that the private folder was deleted
