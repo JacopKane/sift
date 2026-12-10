@@ -182,6 +182,18 @@ Feature: What the browser can do
       | an address that only pretends to be this computer | survey Downloads with the model | 400  | nothing was read and no model was asked    |
       | sift's own page                                   | empty the basket                | 200  | node_modules is in the Trash with its line |
 
+  Scenario Outline: A link with a folder in it is followed only when no other website sent it
+    When <who> sends the browser to sift's page with Downloads in the link
+    Then the browser ends on <where>
+
+    Examples:
+      | who                                     | where                                 |
+      | https://other.example                   | the plain page, which names no folder |
+      | a page on another port of this computer | the plain page, which names no folder |
+      | the command line, or a typed address    | the page that names Downloads         |
+      | sift's own page                         | the page that names Downloads         |
+      | a browser too old to say who sent it    | the page that names Downloads         |
+
   Scenario: No other website can show sift inside its own page
     When a website asks for sift's page
     Then sift tells the browser that no page may put it in a frame

@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -410,6 +411,62 @@ def no_page_may_frame_it(pages: list[Any]) -> None:
         for page in pages
     }
     assert told == dict.fromkeys(("/", "/docs", "/redoc"), (200, "frame-ancestors 'none'"))
+
+
+def _visits_sent_by(who: str) -> list[dict[str, str]]:
+    """What a browser says about a visit to a page, for each way *who* can start one.
+
+    A visit to a page carries no Origin, so Sec-Fetch-Site is all that names the sender.
+    """
+    if who == "a browser too old to say who sent it":
+        return [{}]
+    senders = {
+        "https://other.example": [
+            {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-User": "?1"},  # a click on its link
+            {"Sec-Fetch-Site": "cross-site"},  # the website set the tab's address by itself
+        ],
+        "a page on another port of this computer": [{"Sec-Fetch-Site": "same-site"}],
+        "the command line, or a typed address": [{"Sec-Fetch-Site": "none"}],
+        "sift's own page": [{"Sec-Fetch-Site": "same-origin"}],
+    }
+    a_visit = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+    return [a_visit | sender for sender in senders[who]]
+
+
+@when(
+    parsers.parse("{who} sends the browser to sift's page with Downloads in the link"),
+    target_fixture="visits",
+)
+def sends_the_browser_to_the_page(client: TestClient, machine: Machine, who: str) -> list[Any]:
+    link = {"root": str(machine.path("Downloads"))}
+    # Followed as a browser follows it, which says the same about the sender each time.
+    return [
+        client.get("/", params=link, headers=said, follow_redirects=True)
+        for said in _visits_sent_by(who)
+    ]
+
+
+@then(parsers.parse("the browser ends on {where}"))
+def browser_ends_on(machine: Machine, visits: list[Any], where: str) -> None:
+    folders_named = {
+        "the plain page, which names no folder": [],
+        "the page that names Downloads": [str(machine.path("Downloads"))],
+    }[where]
+    for visit in visits:
+        said = {
+            name: visit.request.headers.get(name) for name in ("Sec-Fetch-Site", "Sec-Fetch-User")
+        }
+        assert visit.status_code == 200, f"{said} got {visit.status_code}"
+        assert visit.headers["content-type"].startswith("text/html"), said
+        # The page surveys the folder in its address, so the address is what decides.
+        ended_on = parse_qs(urlsplit(str(visit.url)).query).get("root", [])
+        assert ended_on == folders_named, f"{said} ended on {visit.url}"
+        # A copy the browser kept from a typed visit would survey for a website too.
+        kept = {
+            f"{answer.status_code} {answer.url}": answer.headers.get("cache-control")
+            for answer in [*visit.history, visit]
+        }
+        assert set(kept.values()) == {"no-store"}, f"{said} got {kept}"
 
 
 # --------------------------------------------- one survey, open in two tabs ----

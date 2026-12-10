@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Annotated, Any, cast
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
@@ -51,6 +51,12 @@ rather than drawn as slivers nobody can click."""
 
 THIS_COMPUTER = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(:\d+)?")
 """The Host header of a request that was addressed to this computer by name."""
+
+NEVER_KEPT = {"Cache-Control": "no-store"}
+"""Makes the browser ask sift for the page on every visit.
+
+A copy it kept from a typed visit would otherwise be shown to a visit that another
+website sent, and survey the folder in its address."""
 
 
 class Question(BaseModel):
@@ -95,7 +101,8 @@ async def only_our_own_page(request: Request) -> None:
     """Refuse an API request that another website made the browser send.
 
     Listening on 127.0.0.1 keeps other computers out, but not the other tabs of
-    this one. Only the API is guarded, so a link to the page still opens it.
+    this one. Only the API is guarded, so a link to the page still opens it. The
+    page's own route takes the folder out of a link that another website sent.
     """
     # Not request.url, which is built from the Host header we are about to check.
     if not request.scope["path"].startswith("/api/"):
@@ -111,9 +118,17 @@ async def only_our_own_page(request: Request) -> None:
     foreign_origin = origin is not None and origin.partition("://")[2] != host
     # An image or a link sends no Origin, and a survey is a GET that can start a
     # paid model call. Sec-Fetch-Site still says where that request came from.
-    foreign_site = request.headers.get("sec-fetch-site", "none") not in ("same-origin", "none")
-    if foreign_origin or foreign_site:
+    if foreign_origin or sent_by_another_website(request):
         raise HTTPException(403, "Only Sift's own page can ask for this.")
+
+
+def sent_by_another_website(request: Request) -> bool:
+    """Whether the browser says that another website made it send this request.
+
+    A typed address, a bookmark and the tab that `sift <folder>` opens all say "none".
+    So does a browser too old to say anything, which counts as nobody here.
+    """
+    return request.headers.get("sec-fetch-site", "none") not in ("same-origin", "none")
 
 
 class NeverInAFrame:
@@ -183,8 +198,14 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
     basket = Basket()
 
     @app.get("/", response_class=HTMLResponse)
-    async def index() -> HTMLResponse:
-        return HTMLResponse(PAGE.read_text(encoding="utf-8"))
+    async def index(request: Request) -> Response:
+        # The page surveys the folder in its address as soon as it loads, and a website
+        # can send a tab to any address. Such a visit gets the plain first screen. The
+        # Host is not checked here: a website that points its own name at this computer
+        # gets the page, and the guard on the API then refuses the survey.
+        if "root" in request.query_params and sent_by_another_website(request):
+            return RedirectResponse("/", status_code=303, headers=NEVER_KEPT)
+        return HTMLResponse(PAGE.read_text(encoding="utf-8"), headers=NEVER_KEPT)
 
     # Mounted last in create_app so the API routes above always win.
     app.mount("/_app", StaticFiles(directory=STATIC / "_app"), name="assets")
