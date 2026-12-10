@@ -829,7 +829,7 @@ def downloads_replaced_while_it_waits(
     open_page.put_row_in_basket("loose files in Downloads")
     # No with block. After a failure it would wait for a thread that waits for the lock.
     emptying = ThreadPoolExecutor().submit(open_page.empty)
-    until_they_wait(Quarantine._nobody_else, emptying)
+    until_they_wait(Quarantine._nobody_else, emptying, at="fcntl.flock(")
     surveyed_folder_replaced(machine, open_page, "Downloads", "a link to another folder")
     before = layout(machine.root)
     fcntl.flock(busy, fcntl.LOCK_UN)
@@ -1087,10 +1087,10 @@ def two_sifts_wait(
     pool = ThreadPoolExecutor()
     first = pool.submit(Quarantine(held.root).reclaim, caches)
     # One after the other, so that they also wait in this order.
-    until_they_wait(Quarantine._nobody_else, first)
+    until_they_wait(Quarantine._nobody_else, first, at="fcntl.flock(")
     undoes = does == "undoes"
     second = pool.submit(other.undo) if undoes else pool.submit(other.reclaim, node_modules)
-    until_they_wait(Quarantine._nobody_else, first, second)
+    until_they_wait(Quarantine._nobody_else, first, second, at="fcntl.flock(")
     assert caches.exists() and node_modules.exists(), "they did not wait"
     fcntl.flock(busy, fcntl.LOCK_UN)
     (emptied,) = first.result(timeout=10).moved
@@ -1320,7 +1320,7 @@ def replaced_while_it_waits(
         if does == "undoes"
         else pool.submit(waiting.reclaim, node_modules)
     )
-    until_they_wait(Quarantine._nobody_else, work)
+    until_they_wait(Quarantine._nobody_else, work, at="fcntl.flock(")
     sifts_own.rename(machine.path("sift-before"))
     newer = Quarantine(held.root, record=sifts_own / "record.json")
     assert newer.reclaim(machine.path("Sites/old-project/target")).moved
