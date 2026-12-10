@@ -1728,6 +1728,26 @@ def emptied_and_gone(machine: Machine, held: Quarantine, name: str) -> list[Recl
 
 
 @given(
+    parsers.parse(
+        "a sift from before the names in the Trash began at 10000 emptied {name}, "
+        "and then the Trash was emptied in Finder"
+    ),
+    target_fixture="first",
+)
+def emptied_before_the_new_names(machine: Machine, held: Quarantine, name: str) -> list[Reclaimed]:
+    emptied_and_gone(machine, held, name)
+    # Its record, as such a sift wrote it. That is the only place its names are left,
+    # because Finder emptied the Trash.
+    lines = json.loads(held.record_path.read_bytes())
+    for line in lines:
+        top, *below = Path(line["held_at"]).relative_to(held.root).parts
+        number, dash, rest = top.partition("-")
+        line["held_at"] = str(held.root.joinpath(f"{int(number) % 10_000:04d}{dash}{rest}", *below))
+    held.record_path.write_text(json.dumps(lines))
+    return held.held()
+
+
+@given(
     parsers.parse("an older sift moved {name}, and then the Trash was emptied in Finder"),
     target_fixture="first",
 )
@@ -1770,6 +1790,15 @@ def a_new_name(held: Quarantine, first: list[Reclaimed], second: Second) -> None
     names = [line.held_at.relative_to(held.root).parts[0] for line in first]
     given = second.held_at.relative_to(held.root).parts[0]
     assert given.lower() not in {name.lower() for name in names}
+
+
+@then("it gets a new name in the Trash, one that an older sift never gives")
+def a_name_no_older_sift_gives(held: Quarantine, first: list[Reclaimed], second: Second) -> None:
+    a_new_name(held, first, second)
+    given = second.held_at.relative_to(held.root).parts[0]
+    # Every name the older sift's _free_slot can give, so also every one its record holds.
+    older_gives = {f"{index:04d}-{second.path.name}".lower() for index in range(10_000)}
+    assert given.lower() not in older_gives
 
 
 @then("the second is back in its own place, and nothing is in the place of the first")
@@ -1837,6 +1866,96 @@ def second_is_left_alone(second: Second, first: list[OlderReclaimed], held: Quar
     assert _layout_of(second.held_at) == second.before
     assert [line.original for line in first if os.path.lexists(line.original)] == []
     assert {line.original: line.held_at for line in held.held()}[second.path] == second.held_at
+
+
+@dataclass(frozen=True)
+class SameName:
+    """A thing of this sift, and one of the same name for an older sift."""
+
+    ours: Path
+    theirs: Path
+    before: dict[Path, Any]
+
+
+@given(
+    parsers.parse(
+        'a {kind} "{name}" in client-app for this sift, '
+        "and one of the same name in another-app for an older sift"
+    ),
+    target_fixture="same_name",
+)
+def two_of_one_name(machine: Machine, kind: str, name: str) -> SameName:
+    places = [machine.path(f"Sites/{project}/{name}") for project in ("client-app", "another-app")]
+    for place in places:
+        if not os.path.lexists(place):
+            place.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "file":
+                place.write_text(f"the {name} of {place.parent.name}")
+            else:
+                place.mkdir()
+                (place / "own.txt").write_text(f"only in the {name} of {place.parent.name}")
+        assert place.is_file() if kind == "file" else place.is_dir()
+    return SameName(*places, before={place: layout(place) for place in places})
+
+
+@when(
+    "the older sift empties its own, and this sift empties its own just after the older one "
+    "picked a name in the Trash"
+)
+def both_empty_at_once(held: Quarantine, older: OlderQuarantine, same_name: SameName) -> None:
+    def this_sift_empties(_: dict[str, Any]) -> None:
+        assert held.reclaim(same_name.ours).moved
+
+    # Between its look at the name and its move, where the older sift takes no lock.
+    meanwhile = EachTimeBefore(
+        OlderQuarantine.reclaim,
+        at="shutil.move(str(path), str(held_at))",
+        meanwhile=this_sift_empties,
+    )
+    assert meanwhile.run(older.reclaim, same_name.theirs).moved
+    assert meanwhile.arrivals == 1
+
+
+def _own_lines(held: Quarantine, older: OlderQuarantine) -> dict[str, dict[Path, Path]]:
+    """What each record names by itself. held() would also take in the older one."""
+    ours = json.loads(held.record_path.read_bytes())
+    return {
+        "this sift": {Path(line["original"]): Path(line["held_at"]) for line in ours},
+        "the older sift": {line.original: line.held_at for line in older.held()},
+    }
+
+
+@then("each is in the Trash where exactly one record names it, with what it held before")
+def each_named_once(held: Quarantine, older: OlderQuarantine, same_name: SameName) -> None:
+    lines = _own_lines(held, older)
+    assert list(lines["this sift"]) == [same_name.ours]
+    assert list(lines["the older sift"]) == [same_name.theirs]
+    for record in lines.values():
+        for original, held_at in record.items():
+            assert not os.path.lexists(original)
+            assert _layout_of(held_at) == same_name.before[original]
+
+
+@then("no place in the Trash is named by both records")
+def no_place_named_twice(held: Quarantine, older: OlderQuarantine) -> None:
+    ours, theirs = (
+        {held_at.relative_to(held.root).parts[0].lower() for held_at in record.values()}
+        for record in _own_lines(held, older).values()
+    )
+    assert not ours & theirs
+
+
+@when("each sift undoes what is in its own record", target_fixture="undone")
+def each_undoes(held: Quarantine, older: OlderQuarantine) -> Receipt:
+    older.undo()
+    return held.undo()
+
+
+@then("both are back in their own places, each with its own contents")
+def both_back(same_name: SameName, undone: Receipt, held: Quarantine) -> None:
+    assert undone.refused == undone.gone == []
+    assert {place: _layout_of(place) for place in same_name.before} == same_name.before
+    assert held.held() == []
 
 
 @given("somebody put another node_modules in the same place in the Trash", target_fixture="other")

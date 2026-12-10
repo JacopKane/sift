@@ -44,7 +44,11 @@ OLDER_RECORD = "manifest.json"
 """What sift wrote until now. Only read, because an older sift can still be writing it."""
 
 OLDER_NUMBERS = 10_000
-"""An older sift numbers what it puts in the bin from 0 up to this."""
+"""An older sift numbers what it puts in the bin from 0 up to this. Ours start here.
+
+An older sift looks for a free name and moves later, with no lock. If both picked from
+the same numbers in the same instant, its move would replace our file in the bin, or go
+into our folder. Its names have four digits and ours five, so they never meet."""
 
 OURS = Path.home() / ".sift"
 """Where the record lives when the bin is not ours to put files in."""
@@ -206,10 +210,6 @@ class _Record(NamedTuple):
 
     complaints: list[str]
     """What the person should know when a record could not be read."""
-
-    first_number: int = 0
-    """Where to start numbering what goes into the bin, to miss the names of a record that
-    we cannot read."""
 
 
 class _Fate(Enum):
@@ -386,8 +386,8 @@ class Quarantine:
         When the folder is replaced meanwhile, the rest stays. What has moved by then has
         its line in the old folder, wherever that is now.
         """
-        lines, places, complaints, first_number = self._read_locked(folder)
-        slots = self._slots_for(ready, self._names_of(places), first_number)
+        lines, places, complaints = self._read_locked(folder)
+        slots = self._slots_for(ready, self._names_of(places))
         placed = [(item, slot) for item in ready if (slot := slots[item.wanted.path])]
         stayed = [_all_of(path, _no_safe_place) for path, slot in slots.items() if slot is None]
         if not placed:
@@ -473,7 +473,7 @@ class Quarantine:
         return Receipt(refused=[f"Nothing was put back, because {why}."])
 
     def _put_everything_back(self, folder: int) -> Receipt:
-        lines, _, complaints, _ = self._read_locked(folder)
+        lines, _, complaints = self._read_locked(folder)
         refused: list[str] = []
         gone: list[str] = []
         picked: dict[_Fate, set[tuple[str | None, Path]]] = {fate: set() for fate in _Fate}
@@ -614,8 +614,7 @@ class Quarantine:
                 f"The record of an older sift at {self.older_record_path} could not be read, "
                 "so nothing was taken over from it."
             )
-            # It can name any place that an older sift gives, so we give none of those.
-            return _Record(ours or [], _places_in(ours), [complaint], OLDER_NUMBERS)
+            return _Record(ours or [], _places_in(ours), [complaint])
         return _Record(_joined(ours, older or []), _places_in(ours) | _places_in(older), [])
 
     def _write(self, lines: Sequence[Reclaimed], folder: int) -> None:
@@ -661,9 +660,7 @@ class Quarantine:
             if self.root in place.parents
         }
 
-    def _slots_for(
-        self, ready: Sequence[_Ready], named: set[str], first: int
-    ) -> dict[Path, Path | None]:
+    def _slots_for(self, ready: Sequence[_Ready], named: set[str]) -> dict[Path, Path | None]:
         """A free place in the bin for each thing that was chosen, if there is one.
 
         Two directories can share a name — every node_modules does — so the slot
@@ -677,7 +674,7 @@ class Quarantine:
         not_given_away: dict[str, Iterator[int]] = {}
         for path in dict.fromkeys(item.wanted.path for item in ready):
             numbers = not_given_away.setdefault(
-                _as_one_name(path.name), iter(range(first, first + 10_000))
+                _as_one_name(path.name), iter(range(OLDER_NUMBERS, OLDER_NUMBERS + 10_000))
             )
             slots[path] = next(
                 (
