@@ -22,7 +22,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sift.ask import ask
-from sift.basket import Basket, NotShown, Shown, item_for, item_for_row
+from sift.basket import Basket, NotShown, Shown, item_for, items_for_row
 from sift.catalog import load_catalog
 from sift.classify import classify
 from sift.config import settings
@@ -270,7 +270,10 @@ def create_app(home: Path | None = None, quarantine: Path | None = None) -> Fast
         try:
             if request.taking == "row":
                 plan = surveys.plans.get(str(Path(request.root).expanduser()))
-                basket.add(item_for_row(tree, plan, path, request.size_bytes, request.excluding))
+                # All of them are built first, so a folder that left the survey adds none.
+                items = items_for_row(tree, plan, path, request.size_bytes, request.excluding)
+                for item in items:
+                    basket.add(item)
             elif request.taking == "folder":
                 basket.add(item_for(tree, path))
             else:
