@@ -9,12 +9,14 @@ import platform
 import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import httpx2
@@ -409,6 +411,43 @@ def until_they_wait(function: Callable[..., Any], *work: Future[Any]) -> None:
         assert not any(each.done() for each in work), "it did not wait"
         time.sleep(0.001)
     raise AssertionError(f"nothing came to wait in {code.co_name}")
+
+
+class StopAt:
+    """A breakpoint at the first call into *function* of sift, in the thread of `run`.
+
+    Nothing of sift is replaced. The thread stops before the first line of that function
+    until `go_on`, so a test can act at exactly that point, however slow the disk is.
+    """
+
+    def __init__(self, function: Callable[..., Any]) -> None:
+        self._code = inspect.unwrap(function).__code__
+        self._arrived = threading.Event()
+        self._go_on = threading.Event()
+
+    def run[Result](self, work: Callable[..., Result], *arguments: Any) -> Result:
+        def at_each_call(frame: FrameType, event: str, _: Any) -> None:
+            if event == "call" and frame.f_code is self._code:
+                sys.settrace(None)  # Only the first call stops.
+                self._arrived.set()
+                if not self._go_on.wait(timeout=60):
+                    raise AssertionError(f"nobody let it go on from {self._code.co_name}")
+
+        sys.settrace(at_each_call)
+        try:
+            return work(*arguments)
+        finally:
+            sys.settrace(None)
+
+    def until_it_arrives(self, work: Future[Any]) -> None:
+        for _ in range(60_000):
+            if self._arrived.wait(timeout=0.001):
+                return
+            assert not work.done(), f"it never came to {self._code.co_name}"
+        raise AssertionError(f"nothing came to {self._code.co_name}")
+
+    def go_on(self) -> None:
+        self._go_on.set()
 
 
 def only_on_a_mac(why: str) -> None:
